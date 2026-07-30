@@ -1,0 +1,74 @@
+CONFIG_LV_MEM_CUSTOM=y
+CONFIG_LV_MEMCPY_MEMSET_STD=y
+CONFIG_LV_USE_USER_DATA=y
+CONFIG_LV_USE_CHART=y
+CONFIG_LV_USE_PERF_MONITOR=y
+
+CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y
+CONFIG_PARTITION_TABLE_CUSTOM=y
+
+CONFIG_ESP32S3_DATA_CACHE_LINE_64B=y
+CONFIG_ESP32S3_DATA_CACHE_LINE_SIZE=64
+
+CONFIG_ESP32S3_DEFAULT_CPU_FREQ_240=y
+CONFIG_ESP32S3_DEFAULT_CPU_FREQ_MHZ=240
+
+# ---------------------------------------------------------------------------
+# Performance. This panel is PSRAM-bandwidth bound (see docs/handoff.md §4),
+# so these are ordered by how much they actually move FPS.
+# ---------------------------------------------------------------------------
+
+# Build the whole app -O2 instead of -Og. The stock example ships at
+# COMPILER_OPTIMIZATION_DEBUG, which leaves LVGL's blend loops unoptimised —
+# this is the single largest win available and costs nothing but binary size.
+CONFIG_COMPILER_OPTIMIZATION_PERF=y
+
+# Assertions off in the hot path. LVGL and the LCD driver assert liberally;
+# at -O2 those checks are pure overhead once the config is known good.
+CONFIG_COMPILER_OPTIMIZATION_ASSERTIONS_SILENT=y
+
+# Bigger caches. The frame buffer lives in PSRAM and is walked linearly every
+# frame, so data-cache misses are the dominant stall. 64 KB data cache with
+# 64 B lines roughly halves the miss rate versus the 32 KB default.
+CONFIG_ESP32S3_DATA_CACHE_64KB=y
+CONFIG_ESP32S3_INSTRUCTION_CACHE_32KB=y
+CONFIG_ESP32S3_INSTRUCTION_CACHE_LINE_32B=y
+
+# LVGL refreshes every 30 ms (~33 FPS) by default, which caps the spin no
+# matter how fast the draw is. 16 ms lets it target ~60.
+CONFIG_LV_DISP_DEF_REFR_PERIOD=16
+
+# Tick every 1 ms rather than 10. The spin animation is time-driven, so a
+# coarse tick makes rotation visibly steppy independent of frame rate.
+CONFIG_FREERTOS_HZ=1000
+
+# Shadow drawing is unused by this UI and its cache costs RAM. Explicitly zero.
+CONFIG_LV_SHADOW_CACHE_SIZE=0
+
+# Put LVGL's blend and image-transform loops in IRAM. Rotating the 480 px disc
+# stalls the CPU fetching those loops over the external bus, which is what made
+# the spin jagged; Espressif recommend this for exactly that symptom.
+#
+# This only fits because Bluetooth is now off below — BT owned all 16 KB of
+# IRAM and the link overflowed with it enabled.
+CONFIG_LV_ATTRIBUTE_FAST_MEM_USE_IRAM=y
+CONFIG_LV_MEM_BUF_MAX_NUM=24
+
+# Bluetooth off. The Waveshare demo enabled it for a wireless-scan page this UI
+# does not have; Wireless.c and LVGL_Example.c are no longer built, so nothing
+# references the BLE APIs. Frees the IRAM the rotation needs, plus ~60 KB DRAM.
+# WiFi stays on — M3 depends on it.
+# CONFIG_BT_ENABLED is not set
+
+# WebSocket support in esp_http_server — off by default, M3 needs it.
+CONFIG_HTTPD_WS_SUPPORT=y
+
+# WiFi credentials live in sdkconfig.defaults.local, which is NOT tracked by
+# git. Copy sdkconfig.defaults.local.example and fill it in. ESP-IDF merges any
+# sdkconfig.defaults.* automatically, so the build picks it up with no extra
+# flags — and the password never enters the repo history.
+
+# Route the console over native USB. The 2.8C enumerates as a USB Serial Device
+# (USB-CDC), not a UART bridge, so the default UART0 console goes to pins nobody
+# is reading and the monitor stays silent.
+CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y

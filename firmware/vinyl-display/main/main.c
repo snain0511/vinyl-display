@@ -1,0 +1,160 @@
+#include <stdio.h>
+#include "sdkconfig.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "freertos/semphr.h"
+#include "TCA9554PWR.h"
+#include "PCF85063.h"
+#include "QMI8658.h"
+#include "ST7701S.h"
+#include "SD_MMC.h"
+#include "LVGL_Driver.h"
+#include "Button_Driver.h"
+#include "Vinyl_UI.h"
+#include "Vinyl_Net.h"
+#include "GT911.h"
+#include "BAT_Driver.h"
+
+void Driver_Loop(void *parameter)
+{
+    while(1)
+    {
+        QMI8658_Loop();
+        RTC_Loop();
+        BAT_Get_Volts();
+        vTaskDelay(pdMS_TO_TICKS(100));
+    }
+    vTaskDelete(NULL);
+}
+void Driver_Init(void)
+{
+    Flash_Searching();
+    BAT_Init();
+    I2C_Init();
+    PCF85063_Init();
+    QMI8658_Init();
+    EXIO_Init();                    // Example Initialize EXIO
+    /* Pinned to core 1, away from LVGL and the RGB panel's bounce-buffer ISR on
+     * core 0. Espressif call out both CPUs hitting PSRAM through cache at once
+     * as a cause of screen shift and flicker, and this task polls I2C sensors
+     * every 100 ms for a UI that no longer displays them. */
+    xTaskCreatePinnedToCore(
+        Driver_Loop,
+        "Other Driver task",
+        4096,
+        NULL,
+        3,
+        NULL,
+        1);
+}
+/* Swipe handler: send the command up the WebSocket. The PC helper calls SMTC
+ * TrySkipNext/TrySkipPrevious and reports the new track back — the display
+ * never changes track on its own. */
+static void on_vinyl_cmd(vinyl_cmd_t cmd)
+{
+    printf("vinyl: cmd %s\n", cmd == VINYL_CMD_NEXT ? "next" : "prev");
+    Vinyl_Net_SendCmd(cmd);
+}
+
+/* Drives the UI with fake metadata so M1 can be verified on the panel before
+ * any connectivity exists. Delete once M3 feeds real data in.
+ *
+ * This is an lv_timer, not a FreeRTOS task: LVGL 8.2 is not thread-safe, and
+ * lv_timer callbacks run on the same thread as lv_timer_handler below. */
+static void Vinyl_SelfTest(lv_timer_t *t)
+{
+    /* Real data has taken over — the fake tracks retire permanently. */
+    if (Vinyl_Net_TrackReceived()) {
+        lv_timer_del(t);
+        return;
+    }
+
+    static const char *titles[]  = { "Midnight City", "Nightcall", "Teardrop" };
+    static const char *artists[] = { "M83", "Kavinsky", "Massive Attack" };
+    static const uint32_t DURATION_MS = 214000;
+    static uint32_t pos = 0;
+    static int i = 0;
+
+    vinyl_track_t track = {0};
+    snprintf(track.title,  sizeof(track.title),  "%s", titles[i]);
+    snprintf(track.artist, sizeof(track.artist), "%s", artists[i]);
+    track.duration_ms = DURATION_MS;
+    track.position_ms = pos;
+    track.playing = true;
+
+    /* On a new track, synthesise a cover so the disc shows real album art
+     * instead of the bare placeholder. Stands in for the PC helper until M4.
+     * Built one row at a time straight into the UI's buffer to avoid a second
+     * 450 KB allocation. */
+    if (pos == 0) {
+        static const lv_color_t tint[] = {
+            LV_COLOR_MAKE(0x2b, 0x4f, 0x6b),
+            LV_COLOR_MAKE(0xc2, 0x5a, 0x2b),
+            LV_COLOR_MAKE(0x3d, 0x6b, 0x45),
+        };
+        uint8_t *art = heap_caps_malloc(VINYL_ART_BYTES, MALLOC_CAP_SPIRAM);
+        if (art) {
+            lv_color_t *px = (lv_color_t *)art;
+            const lv_color_t c = tint[i];
+            for (int y = 0; y < VINYL_ART_D; y++) {
+                for (int x = 0; x < VINYL_ART_D; x++) {
+                    /* Four solid quadrants plus a bright wedge. Deliberately
+                     * blocky and saturated: a smooth wash made it impossible to
+                     * tell washed-out rendering from a washed-out test image. */
+                    lv_color_t v = c;
+                    if ((x < VINYL_ART_D / 2) != (y < VINYL_ART_D / 2)) {
+                        v = lv_color_mix(c, lv_color_black(), 160);
+                    }
+                    if (y > VINYL_ART_D * 3 / 4) {
+                        v = lv_color_white();      /* a hard white band */
+                    }
+                    px[y * VINYL_ART_D + x] = v;
+                }
+            }
+            Vinyl_UI_SetAlbumArt(art, VINYL_ART_BYTES);
+            free(art);
+        }
+    }
+
+    Vinyl_UI_SetTrack(&track);
+
+    /* Sweep the ring across the track, then move to the next one. */
+    pos += 4000;
+    if (pos >= DURATION_MS) {
+        pos = 0;
+        i = (i + 1) % 3;
+    }
+}
+
+void app_main(void)
+{
+    button_Init();
+    /* Wireless_Init() removed: it starts a BLE scan the vinyl UI never uses,
+     * and Bluetooth costs DRAM plus bus cycles. M3 brings its own WiFi +
+     * WebSocket module. */
+    Driver_Init();
+    LCD_Init();
+    Touch_Init();     /* after I2C (Driver_Init) and panel reset (LCD_Init) */
+    SD_Init();
+    LVGL_Init();
+/********************* Vinyl UI *********************/
+    Vinyl_UI_Init();
+    Vinyl_UI_SetCommandHandler(on_vinyl_cmd);
+    Vinyl_Net_Init();
+
+
+    lv_timer_create(Vinyl_SelfTest, 250, NULL);
+    /* Let LVGL set the pace. The stock loop slept a fixed 10 ms before every
+     * handler call, which capped the whole UI at ~100 Hz before rendering time
+     * was even counted — metadata fades got only a handful of steps and looked
+     * laggy. lv_timer_handler() returns when it next needs servicing; sleeping
+     * exactly that long keeps animations at full rate and still yields the CPU
+     * when there is genuinely nothing to draw. */
+    while (1) {
+        uint32_t next_ms = lv_timer_handler();
+        if (next_ms == LV_NO_TIMER_READY) next_ms = 10;
+        if (next_ms < 1) next_ms = 1;     /* always yield to lower-prio tasks */
+        if (next_ms > 20) next_ms = 20;   /* stay responsive to touch */
+        vTaskDelay(pdMS_TO_TICKS(next_ms));
+    }
+}

@@ -1,0 +1,9 @@
+# Copy this file to sdkconfig.defaults.local and fill in your network.
+# ESP-IDF merges every sdkconfig.defaults* file automatically, so no extra
+# build flags are needed. The .local file is gitignored so credentials stay
+# off GitHub.
+#
+# Leave the SSID empty to build display-only: the UI runs, shows
+# "WiFi not set", and never starts the WebSocket server.
+CONFIG_VINYL_WIFI_SSID=""
+CONFIG_VINYL_WIFI_PASSWORD=""

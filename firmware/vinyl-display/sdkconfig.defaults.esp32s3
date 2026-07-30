@@ -1,0 +1,11 @@
+CONFIG_SPIRAM=y
+CONFIG_SPIRAM_MODE_OCT=y
+CONFIG_SPIRAM_SPEED_80M=y
+
+# PSRAM XIP. Espressif "highly recommends" this for RGB panels in bounce-buffer
+# mode: it moves instructions and rodata into PSRAM at boot so the CPU stops
+# fetching from flash, which is what causes flicker when flash is busy (NVS
+# writes, OTA). Supersedes the older SPIRAM_FETCH_INSTRUCTIONS + SPIRAM_RODATA
+# pair — XIP_FROM_PSRAM selects both.
+#   https://docs.espressif.com/projects/esp-idf/en/stable/esp32s3/api-reference/peripherals/lcd/rgb_lcd.html
+CONFIG_SPIRAM_XIP_FROM_PSRAM=y

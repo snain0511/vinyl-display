@@ -1,0 +1,35 @@
+# ESP-IDF build output
+firmware/vinyl-display/build/
+firmware/vinyl-display/sdkconfig
+firmware/vinyl-display/sdkconfig.old
+firmware/vinyl-display/managed_components/
+firmware/vinyl-display/dependencies.lock
+
+# sdkconfig is generated from sdkconfig.defaults (which IS tracked) and
+# contains the resolved WiFi credentials — keep it out of the repo.
+
+# WiFi credentials. sdkconfig.defaults.local holds the real SSID/password;
+# only the .example template is tracked.
+sdkconfig.defaults.local
+
+# .NET build output
+pc-helper/**/bin/
+pc-helper/**/obj/
+
+# Throwaway diagnostic project
+pc-helper/probe/
+
+# Waveshare's unmodified vendor demos (~2900 files). Kept locally as reference
+# for the ST7701S init sequence; nothing here is built. Re-download from
+# https://www.waveshare.com/wiki/ESP32-S3-Touch-LCD-2.8C if needed.
+esp32-circle-demo/
+
+# Vendored LVGL 8.2, pulled by the IDF component manager from
+# idf_component.yml (lvgl/lvgl ~8.2.0). Not our code; restored by `idf.py build`.
+firmware/vinyl-display/components/lvgl__lvgl/
+
+# Editor / OS
+.vscode/ipch/
+*.user
+Thumbs.db
+desktop.ini

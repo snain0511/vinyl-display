@@ -1,0 +1,23 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <!-- net8.0-windows10.0.19041.0 unlocks the WinRT projection: SMTC lives in
+         Windows.Media.Control and thumbnails arrive as IRandomAccessStream.
+         Per decisions.md #1, this is exactly why the helper is C#. -->
+    <TargetFramework>net8.0-windows10.0.19041.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <RootNamespace>VinylHelper</RootNamespace>
+    <AssemblyName>VinylHelper</AssemblyName>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <!-- System.Drawing.Common is Windows-only by design here; we are Windows-only. -->
+    <UseWindowsForms>false</UseWindowsForms>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <!-- GDI+ for decoding the SMTC thumbnail and resizing it to the disc. -->
+    <PackageReference Include="System.Drawing.Common" Version="8.0.7" />
+  </ItemGroup>
+
+</Project>
