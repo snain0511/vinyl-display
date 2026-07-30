@@ -263,6 +263,10 @@ void Vinyl_Net_Init(void)
         return;
     }
 
+    ESP_LOGI(NET_TAG, "pre-WiFi internal heap: %u B free, %u B largest block",
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+
     /* NVS backs WiFi calibration data. The stock demo did this inside its
      * Wireless module, which is no longer compiled. */
     esp_err_t err = nvs_flash_init();

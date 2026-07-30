@@ -15,6 +15,11 @@
 #include "Vinyl_Net.h"
 #include "GT911.h"
 #include "BAT_Driver.h"
+#include "Vinyl_Panel.h"
+#include "esp_log.h"
+#include "esp_timer.h"
+
+static const char *MAIN_TAG = "Vinyl";
 
 void Driver_Loop(void *parameter)
 {
@@ -140,6 +145,12 @@ static void Vinyl_Render_Task(void *arg)
     int64_t last_us = esp_timer_get_time();
     float angle = 0.0f;
 
+    /* Frame accounting. Smoothness is a bandwidth question, and every previous
+     * attempt was judged by eye — log the real rate so "still jagged" can be
+     * separated from "drawing at 12 FPS". */
+    int64_t report_us = last_us;
+    uint32_t frames = 0, draw_us_total = 0;
+
     while (1) {
         const int64_t now_us = esp_timer_get_time();
         const float dt = (float)(now_us - last_us) / 1000000.0f;
@@ -152,9 +163,27 @@ static void Vinyl_Render_Task(void *arg)
 
         /* Draw even while paused: the panel still needs the record present, and
          * a static redraw is the same cost as a moving one. */
+        const int64_t t0 = esp_timer_get_time();
         Vinyl_Record_Draw(angle);
+        draw_us_total += (uint32_t)(esp_timer_get_time() - t0);
+        frames++;
 
-        vTaskDelay(pdMS_TO_TICKS(16));      /* ~60 Hz ceiling */
+        if (now_us - report_us >= 5000000) {       /* every 5 s */
+            const float fps = frames * 1000000.0f / (float)(now_us - report_us);
+            extern uint32_t vinyl_rec_us_clear, vinyl_rec_us_rot, vinyl_rec_us_push;
+            ESP_LOGI(MAIN_TAG,
+                     "record: %.1f FPS, %u us/frame (clear %u, rotate %u, push %u)",
+                     fps, (unsigned)(draw_us_total / (frames ? frames : 1)),
+                     (unsigned)vinyl_rec_us_clear, (unsigned)vinyl_rec_us_rot,
+                     (unsigned)vinyl_rec_us_push);
+            frames = 0;
+            draw_us_total = 0;
+            report_us = now_us;
+        }
+
+        /* Pace to ~60 Hz. If a draw overruns this the delay still yields one
+         * tick, so the task can never starve core 1. */
+        vTaskDelay(pdMS_TO_TICKS(16));
     }
 }
 
@@ -165,15 +194,44 @@ void app_main(void)
      * and Bluetooth costs DRAM plus bus cycles. M3 brings its own WiFi +
      * WebSocket module. */
     Driver_Init();
+    /* Before anything can draw: both LVGL's flush and the record task copy into
+     * the one framebuffer, and the mutex is what keeps them from interleaving. */
+    Vinyl_Panel_LockInit();
     LCD_Init();
     Touch_Init();     /* after I2C (Driver_Init) and panel reset (LCD_Init) */
     SD_Init();
+
+    /* Before LVGL_Init, deliberately. Both compete for internal SRAM, and the
+     * record's 115 KB source sprite needs one contiguous block — allocate it
+     * after LVGL's draw buffers have fragmented the heap and it silently falls
+     * back to PSRAM, which costs ~16 ms per frame in the rotation. LVGL's
+     * buffers are the flexible ones: they fall back gracefully and only carry
+     * the ring and the text. */
+    const bool record_ok = Vinyl_Record_Init();
+    if (!record_ok) {
+        ESP_LOGE(MAIN_TAG, "record renderer unavailable — disc will not spin");
+    }
+
     LVGL_Init();
 /********************* Vinyl UI *********************/
     Vinyl_UI_Init();
     Vinyl_UI_SetCommandHandler(on_vinyl_cmd);
     Vinyl_Net_Init();
 
+    /* Core 1, away from LVGL and the RGB panel's bounce-buffer ISR on core 0.
+     * Priority 2: below the driver poll, above the idle loop — this task must
+     * yield to anything time-critical, since a late frame is invisible but a
+     * starved WebSocket is not. */
+    if (record_ok) {
+        xTaskCreatePinnedToCore(
+            Vinyl_Render_Task,
+            "vinyl_render",
+            4096,
+            NULL,
+            2,
+            NULL,
+            1);
+    }
 
     lv_timer_create(Vinyl_SelfTest, 250, NULL);
     /* Let LVGL set the pace. The stock loop slept a fixed 10 ms before every

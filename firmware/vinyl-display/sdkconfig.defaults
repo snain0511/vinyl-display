@@ -63,6 +63,25 @@ CONFIG_LV_MEM_BUF_MAX_NUM=24
 # WebSocket support in esp_http_server — off by default, M3 needs it.
 CONFIG_HTTPD_WS_SUPPORT=y
 
+# Allow the legacy I2C driver to coexist with the new one.
+#
+# Without this the board boot-loops before app_main: IDF installs a global
+# constructor (driver/i2c/i2c.c check_i2c_driver_conflict) that abort()s if the
+# new i2c_master driver is linked alongside the legacy one. M5GFX's
+# platforms/esp32/common.cpp calls i2c_new_master_bus, which pulls the new
+# driver in, while Waveshare's I2C_Driver.c, TCA9554, GT911, PCF85063 and
+# QMI8658 all use the legacy driver/i2c.h API.
+#
+# Safe here because the two never both drive the bus: M5GFX's I2C helper is
+# reached only through its own bus API, which this project never calls. We use
+# LGFX_Sprite for pixel work and Waveshare's SPI sequence for panel init (the
+# ST7701's reset/CS hang off the TCA9554 expander, which Bus_RGB cannot drive),
+# so the new driver is linked but never initialised.
+#
+# The alternative is migrating four working sensor drivers to i2c_master.h —
+# real risk against proven code, for no functional gain.
+CONFIG_I2C_SKIP_LEGACY_CONFLICT_CHECK=y
+
 # WiFi credentials live in sdkconfig.defaults.local, which is NOT tracked by
 # git. Copy sdkconfig.defaults.local.example and fill it in. ESP-IDF merges any
 # sdkconfig.defaults.* automatically, so the build picks it up with no extra

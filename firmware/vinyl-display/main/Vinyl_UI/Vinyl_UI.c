@@ -1,5 +1,5 @@
 #include "Vinyl_UI.h"
-#include "Vinyl_Frames.h"
+#include "Vinyl_Record.h"
 
 #include <string.h>
 #include <stdlib.h>
@@ -38,21 +38,15 @@ static const char *VINYL_TAG = "Vinyl";
  *  STATIC VARIABLES
  **********************/
 static lv_obj_t *scr;
-static lv_obj_t *disc;            /* rotating: holds the art canvas */
-static lv_obj_t *art_canvas;
-/* Displays the pre-rendered rotation frames, scaled up to the disc. Sits over
- * the canvas, which becomes the off-screen source the frames are built from. */
-static lv_obj_t *spin_img;
-static const lv_img_dsc_t *last_frame;
+static lv_obj_t *disc;            /* transparent: parent for the art source */
+static lv_obj_t *art_canvas;      /* off-screen source the record is baked from */
 static lv_obj_t *sheen;           /* fixed highlight, must NOT rotate */
-static lv_obj_t *spindle;
 static lv_obj_t *ring_shadow;
 static lv_obj_t *progress_ring;
 static lv_obj_t *meta_layer;      /* scrim + text, fades in and out */
 static lv_obj_t *title_label;
 static lv_obj_t *artist_label;
 
-static lv_anim_t     spin_anim;
 static lv_timer_t   *meta_timer;
 static bool          spin_running;
 static vinyl_cmd_cb_t cmd_cb;
@@ -99,7 +93,6 @@ static lv_point_t press_point;
 /**********************
  *  STATIC PROTOTYPES
  **********************/
-static void spin_exec_cb(void *obj, int32_t angle);
 static void meta_hide_timer_cb(lv_timer_t *t);
 static void screen_event_cb(lv_event_t *e);
 static void build_disc(void);
@@ -116,29 +109,17 @@ static void meta_set_shown(bool shown);
  *   STATIC FUNCTIONS
  **********************/
 
-/* LVGL transform angles are in 0.1 degree units. */
-/* Advance the spin by swapping to a pre-rendered frame.
+/* Rotation is no longer driven from here at all.
  *
- * No rotation happens here — lv_img_set_angle re-samples the whole 480 px
- * bitmap on every call, which is PSRAM-bandwidth bound and was the entire
- * cause of the jagged spin. Pointing the image at an already-rotated sprite is
- * a bulk sequential blit instead, so cost is O(1) in the artwork.
+ * Every LVGL-side approach was ruled out on hardware: lv_img_set_angle
+ * resamples the full 480 px bitmap through the widget pipeline each frame
+ * (PSRAM-bandwidth bound, visibly jagged), and the pre-rendered frame cache was
+ * smooth but quantised to whatever fits in RAM — 72 frames is 5-degree steps,
+ * and 360 frames does not fit by an order of magnitude.
  *
- * Falls back to live rotation only if the frame cache could not be allocated. */
-static void spin_exec_cb(void *obj, int32_t angle)
-{
-    const uint32_t step = ((uint32_t)(angle % 3600) * VINYL_FRAME_COUNT) / 3600;
-    const lv_img_dsc_t *frame = Vinyl_Frames_Get(step);
-
-    if (frame != NULL) {
-        if (frame != last_frame) {
-            lv_img_set_src(spin_img, frame);
-            last_frame = frame;
-        }
-        return;
-    }
-    lv_img_set_angle((lv_obj_t *)obj, (int16_t)(angle % 3600));
-}
+ * Vinyl_Record.cpp now rotates at an arbitrary float angle via LovyanGFX and
+ * pushes straight to the panel from its own task. This file keeps only the
+ * play/pause state that task reads (Vinyl_UI_IsPlaying). */
 
 /* Per-radius KEEP factor (16-bit, 65535 = untouched), computed once at init.
  * Indexed at QUARTER-pixel radius resolution: an integer-radius table
@@ -298,9 +279,18 @@ static void bake_timer_cb(lv_timer_t *t)
         bake_timer = NULL;
         lv_obj_invalidate(art_canvas);
         /* Treated art is final — hand it to the LovyanGFX record, which does
-         * the rotation live. Box-filter down to the source sprite size: the
-         * rotation upscales it back, and sampling a smaller source is what
-         * keeps the per-frame cost inside the panel's bandwidth. */
+         * the rotation live.
+         *
+         * Resampled from the treated 480 px buffer down to the record's source
+         * size. This runs AFTER the vignette bake, so the treatment is carried
+         * into the record rather than lost — the earlier version sampled art
+         * that had not been treated yet, which is why the vignette vanished
+         * once LVGL stopped drawing the disc.
+         *
+         * Box filter over the source rectangle each destination pixel covers.
+         * 480/360 is 4:3, so the footprint is 1 or 2 samples per axis and the
+         * bounds have to be computed rather than assumed — the previous 2x
+         * version hard-coded a 2x2 block and only worked at exactly 240. */
         if (Vinyl_Record_Ready()) {
             static uint16_t *small;
             if (small == NULL) {
@@ -309,23 +299,32 @@ static void bake_timer_cb(lv_timer_t *t)
                     MALLOC_CAP_SPIRAM);
             }
             if (small != NULL) {
-                const int ratio = VINYL_ART_D / VINYL_RECORD_SRC_D;   /* 2 */
                 for (int y = 0; y < VINYL_RECORD_SRC_D; y++) {
-                    const lv_color_t *r0 = &art_buf[(size_t)(y * ratio) * VINYL_ART_D];
-                    const lv_color_t *r1 = &art_buf[(size_t)(y * ratio + 1) * VINYL_ART_D];
+                    const int sy0 = (y * VINYL_ART_D) / VINYL_RECORD_SRC_D;
+                    int sy1 = ((y + 1) * VINYL_ART_D + VINYL_RECORD_SRC_D - 1)
+                              / VINYL_RECORD_SRC_D;
+                    if (sy1 > VINYL_ART_D) sy1 = VINYL_ART_D;
+
                     for (int x = 0; x < VINYL_RECORD_SRC_D; x++) {
-                        const int sx = x * ratio;
-                        /* Average the 2x2 block in 565 space, per channel. */
-                        const uint16_t a = r0[sx].full,     b = r0[sx + 1].full;
-                        const uint16_t c = r1[sx].full,     d = r1[sx + 1].full;
-                        const uint16_t rr = (((a >> 11) & 0x1F) + ((b >> 11) & 0x1F)
-                                           + ((c >> 11) & 0x1F) + ((d >> 11) & 0x1F)) >> 2;
-                        const uint16_t gg = (((a >> 5) & 0x3F) + ((b >> 5) & 0x3F)
-                                           + ((c >> 5) & 0x3F) + ((d >> 5) & 0x3F)) >> 2;
-                        const uint16_t bb = ((a & 0x1F) + (b & 0x1F)
-                                           + (c & 0x1F) + (d & 0x1F)) >> 2;
+                        const int sx0 = (x * VINYL_ART_D) / VINYL_RECORD_SRC_D;
+                        int sx1 = ((x + 1) * VINYL_ART_D + VINYL_RECORD_SRC_D - 1)
+                                  / VINYL_RECORD_SRC_D;
+                        if (sx1 > VINYL_ART_D) sx1 = VINYL_ART_D;
+
+                        uint32_t rr = 0, gg = 0, bb = 0, n = 0;
+                        for (int sy = sy0; sy < sy1; sy++) {
+                            const lv_color_t *row = &art_buf[(size_t)sy * VINYL_ART_D];
+                            for (int sx = sx0; sx < sx1; sx++) {
+                                const uint16_t c = row[sx].full;
+                                rr += (c >> 11) & 0x1F;
+                                gg += (c >> 5)  & 0x3F;
+                                bb +=  c        & 0x1F;
+                                n++;
+                            }
+                        }
+                        if (n == 0) n = 1;
                         small[y * VINYL_RECORD_SRC_D + x] =
-                            (uint16_t)((rr << 11) | (gg << 5) | bb);
+                            (uint16_t)(((rr / n) << 11) | ((gg / n) << 5) | (bb / n));
                     }
                 }
                 Vinyl_Record_SetArt(small);
@@ -465,18 +464,19 @@ static void build_disc(void)
     lv_obj_center(art_canvas);
     lv_img_set_pivot(art_canvas, VINYL_ART_D / 2, VINYL_ART_D / 2);
 
-    /* The canvas is now only the SOURCE the rotation frames are rendered from —
-     * it is never shown. What the user sees is spin_img below. */
+    /* The canvas is now only the SOURCE the record is rendered from — it is
+     * never shown. What the user sees is drawn by Vinyl_Record.cpp, straight to
+     * the panel, at a continuous float angle. */
     lv_obj_add_flag(art_canvas, LV_OBJ_FLAG_HIDDEN);
 
-    /* Displays pre-rendered frames, zoomed from the 240 px sprite up to the
-     * 480 px disc. lv_img zoom is a cheap scaled blit, not a resample of
-     * arbitrary geometry, so it stays within the panel's bandwidth. */
-    spin_img = lv_img_create(disc);
-    lv_obj_center(spin_img);
-    lv_img_set_zoom(spin_img, (256 * VINYL_DISC_D) / VINYL_FRAME_D);
-    lv_img_set_antialias(spin_img, false);
-    lv_obj_clear_flag(spin_img, LV_OBJ_FLAG_CLICKABLE);
+    /* The disc container itself no longer paints anything either. The record
+     * sprite is opaque across the full 480 px circle and is pushed 60 times a
+     * second, so any LVGL fill here would be invisible at best and a source of
+     * flicker at worst — LVGL would keep re-flushing pixels the render task
+     * immediately overwrites. Ring and metadata are the only widgets left with
+     * pixels of their own. */
+    lv_obj_set_style_bg_opa(disc, LV_OPA_TRANSP, 0);
+
     fill_placeholder();
 
     /* Fixed diagonal highlight. Sits on the screen, above the disc but below the
@@ -495,14 +495,10 @@ static void build_disc(void)
      * ever moves to LVGL 9, where gradients carry per-stop alpha. */
     lv_obj_set_style_bg_opa(sheen, LV_OPA_TRANSP, 0);
 
-    spindle = lv_obj_create(scr);
-    lv_obj_remove_style_all(spindle);
-    lv_obj_set_size(spindle, VINYL_SPINDLE_D, VINYL_SPINDLE_D);
-    lv_obj_center(spindle);
-    lv_obj_clear_flag(spindle, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_set_style_radius(spindle, LV_RADIUS_CIRCLE, 0);
-    lv_obj_set_style_bg_color(spindle, COL_BG, 0);
-    lv_obj_set_style_bg_opa(spindle, LV_OPA_COVER, 0);
+    /* Spindle is composited into the record sprite (Vinyl_Record_Draw), not
+     * drawn here. As an LVGL object it sat over the disc and was overwritten by
+     * the record push on every frame, so it would have flickered at the render
+     * task's rate. Geometry lives in VINYL_SPINDLE_HOLE_D. */
 }
 
 static void build_ring(void)
@@ -643,10 +639,26 @@ static void meta_ty_exec_cb(void *obj, int32_t ty)
  * small enough that the scrim's own travel stays below the panel edge. */
 #define META_RISE_PX    18
 
+/* Panel rows the metadata block can cover: the scrim strip plus the rise it
+ * travels through. The record stops short of these while the overlay is up. */
+#define META_RESERVE_ROWS   (116 + META_RISE_PX)
+
+static void meta_hidden_cb(lv_anim_t *a)
+{
+    LV_UNUSED(a);
+    /* Only now is the strip really free — releasing it when the fade STARTS
+     * would let the record paint over text that is still visible. */
+    lv_obj_add_flag(meta_layer, LV_OBJ_FLAG_HIDDEN);
+    Vinyl_Record_SetBottomReserve(0);
+}
+
 static void meta_set_shown(bool shown)
 {
     if (shown) {
         lv_obj_clear_flag(meta_layer, LV_OBJ_FLAG_HIDDEN);
+        /* Claim the strip before the first frame of the fade, so the record is
+         * already off those rows by the time any text is drawn. */
+        Vinyl_Record_SetBottomReserve(META_RESERVE_ROWS);
     }
     /* Kill any anims in flight first — a reveal landing mid-hide otherwise
      * starts from a half-faded value and the motion stutters. */
@@ -670,6 +682,10 @@ static void meta_set_shown(bool shown)
                        shown ? LV_OPA_COVER : LV_OPA_TRANSP);
     lv_anim_set_time(&a, shown ? 380 : VINYL_META_FADE_MS);
     lv_anim_set_path_cb(&a, shown ? lv_anim_path_ease_out : lv_anim_path_ease_in);
+    if (!shown) {
+        /* Hand the strip back to the record once the text has actually gone. */
+        lv_anim_set_ready_cb(&a, meta_hidden_cb);
+    }
     lv_anim_start(&a);
 
     lv_anim_t m;
@@ -742,9 +758,6 @@ void Vinyl_UI_Init(void)
     lv_obj_clear_flag(scr, LV_OBJ_FLAG_SCROLLABLE);
 
     build_darken_lut();   /* before build_disc: the placeholder bake reads it */
-    if (!Vinyl_Frames_Init()) {
-        ESP_LOGW(VINYL_TAG, "frame cache unavailable — live rotation fallback");
-    }
     build_disc();
     build_ring();
     build_meta();
@@ -754,22 +767,16 @@ void Vinyl_UI_Init(void)
     lv_obj_add_event_cb(scr, screen_event_cb, LV_EVENT_PRESSED, NULL);
     lv_obj_add_event_cb(scr, screen_event_cb, LV_EVENT_RELEASED, NULL);
 
-    /* One continuous rotation, looped. Driving the angle from an animation
-     * rather than per-frame code keeps the spin independent of how often
-     * metadata arrives. Paused by default — nothing is playing yet. */
     /* build_disc() returns early if PSRAM could not supply the canvas; without
-     * it there is nothing to animate and every path below would deref null. */
+     * it there is no art source to bake into, and every path below would deref
+     * null. The ring and metadata are already built and stay usable. */
     if (art_canvas == NULL) {
         ESP_LOGE(VINYL_TAG, "disc unavailable — UI running without artwork");
         return;
     }
 
-    lv_anim_init(&spin_anim);
-    lv_anim_set_var(&spin_anim, art_canvas);   /* the image, not its container */
-    lv_anim_set_exec_cb(&spin_anim, spin_exec_cb);
-    lv_anim_set_values(&spin_anim, 0, 3600);                       /* 0.1 deg units */
-    lv_anim_set_time(&spin_anim, 360000 / VINYL_SPIN_DEG_PER_S);   /* ms per revolution */
-    lv_anim_set_repeat_count(&spin_anim, LV_ANIM_REPEAT_INFINITE);
+    /* Paused by default — nothing is playing yet. The render task owns the
+     * angle; this flag is the only thing gating it. */
     spin_running = false;
 
     memset(&last_track, 0, sizeof(last_track));
@@ -795,24 +802,10 @@ void Vinyl_UI_SetPlaying(bool playing)
 {
     last_track.playing = playing;
 
-    if (playing) {
-        /* Re-arm unconditionally rather than early-returning when the flag says
-         * we are already spinning. The flag and reality can diverge: any
-         * lv_anim_del touching this object, or an animation that finished
-         * without repeating, leaves spin_running true with nothing animating —
-         * and the disc then sits still forever. Starting from the CURRENT angle
-         * keeps the re-arm invisible.
-         *
-         * lv_anim_start replaces an existing animation on the same var/cb pair,
-         * so this cannot stack. */
-        const int32_t angle = lv_img_get_angle(art_canvas);
-        lv_anim_set_values(&spin_anim, angle, angle + 3600);
-        lv_anim_start(&spin_anim);
-    } else if (spin_running) {
-        /* Stop leaves the current angle in place — the record halts where it is
-         * rather than snapping back to zero. */
-        lv_anim_del(art_canvas, spin_exec_cb);
-    }
+    /* Just a flag now. The render task polls Vinyl_UI_IsPlaying() and advances
+     * its own angle off the wall clock, so pausing simply stops the angle
+     * advancing — the record halts exactly where it is, and resuming continues
+     * from there with no snap back to zero. */
     spin_running = playing;
 }
 

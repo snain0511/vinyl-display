@@ -26,13 +26,16 @@
 
 /* Visual spin rate, degrees per second.
  *
- * With 36 cached frames the disc can only ever show 10-degree steps, so the
- * thing that decides whether motion reads as smooth is how long each step is
- * held: the eye forgives a coarse step it sees briefly, and fixates on one it
- * stares at. 8 deg/s holds each frame ~1.25 s and reads as a slow, deliberate
- * turn rather than a stutter — and a real LP is 33 1/3 RPM at the label, which
- * at this scale is a slow crawl anyway. Raise only alongside the frame count. */
-#define VINYL_SPIN_DEG_PER_S    8
+ * The old value of 8 was not a look — it was damage control. With a frame cache
+ * the disc could only show 5-degree steps, and 8 deg/s held each step long
+ * enough that the eye read a slow deliberate turn instead of a stutter.
+ *
+ * The LovyanGFX record rotates at an arbitrary float angle, so there are no
+ * steps left to hide and the rate is a free aesthetic choice. 14 deg/s is ~26 s
+ * per revolution: clearly turning but calm, which is what a desk ornament in
+ * peripheral vision wants. A real LP is 33 1/3 RPM, which at this diameter
+ * reads as frantic — this is deliberately not literal. */
+#define VINYL_SPIN_DEG_PER_S    14
 
 /* Pre-rotated frame cache in INTERNAL SRAM (the M2 approach, handoff §4.5).
  *

@@ -2,13 +2,18 @@ idf_component_register(
                         SRCS  "main.c"
                               "EXIO/TCA9554PWR.c"
                               "LCD_Driver/ST7701S.c"
+                              "LCD_Driver/Vinyl_Panel.c"
                               "LVGL_Driver/LVGL_Driver.c"
                               "I2C_Driver/I2C_Driver.c"
                               "PCF85063/PCF85063.c"
                               "QMI8658/QMI8658.c"
                               "SD_Card/SD_MMC.c"
                               "Vinyl_UI/Vinyl_UI.c"
-                              "Vinyl_UI/Vinyl_Frames.c"
+                              # Vinyl_Frames.c — the pre-rendered rotation cache,
+                              # superseded by the LovyanGFX record (continuous
+                              # angle, no per-step storage). Left on disk, out of
+                              # the build, until the new path is signed off on
+                              # hardware; delete both files then.
                               "Vinyl_UI/Vinyl_Record.cpp"
                               "Touch_Driver/GT911.c"
                               "Net/Vinyl_Net.c"

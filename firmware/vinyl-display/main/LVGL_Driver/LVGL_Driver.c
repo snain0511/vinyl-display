@@ -1,5 +1,6 @@
 #include "LVGL_Driver.h"
 #include "GT911.h"
+#include "Vinyl_Panel.h"
 
 static const char *LVGL_TAG = "LVGL";   
 lv_disp_draw_buf_t disp_buf; // contains internal graphic buffer(s) called draw buffer(s)
@@ -24,8 +25,14 @@ void example_lvgl_flush_cb(lv_disp_drv_t *drv, const lv_area_t *area, lv_color_t
     xSemaphoreGive(sem_gui_ready);
     xSemaphoreTake(sem_vsync_end, portMAX_DELAY);
 #endif
-    // pass the draw buffer to the driver
-    esp_lcd_panel_draw_bitmap(panel_handle, offsetx1, offsety1, offsetx2 + 1, offsety2 + 1, color_map);
+    /* Serialised against the record render task on core 1: both copy into the
+     * same framebuffer, and interleaved writes tear. Waiting is correct here —
+     * unlike the render task, LVGL must not drop a flush or the widget is left
+     * permanently stale. */
+    if (Vinyl_Panel_Lock(portMAX_DELAY)) {
+        esp_lcd_panel_draw_bitmap(panel_handle, offsetx1, offsety1, offsetx2 + 1, offsety2 + 1, color_map);
+        Vinyl_Panel_Unlock();
+    }
     lv_disp_flush_ready(drv);
 }
 
@@ -65,15 +72,28 @@ void LVGL_Init(void)
     /* Draw buffers live in internal SRAM, not PSRAM. LVGL renders into these and
      * the flush then copies to the PSRAM frame buffer; putting them in PSRAM
      * means every blend is a PSRAM read-modify-write competing with the LCD's
-     * own DMA reads for the same bus. A quarter-screen buffer is the usual
-     * sweet spot — big enough that most redraws are one flush, small enough to
-     * fit internal RAM twice.
+     * own DMA reads for the same bus — the exact contention that makes the
+     * record's rotation stutter.
+     *
+     * 1/32 screen (15 rows), not the usual 1/4. LVGL no longer draws the disc:
+     * the record is pushed straight to the panel by Vinyl_Record.cpp, leaving
+     * LVGL only the 6 px progress ring at the rim and the metadata strip at the
+     * bottom. Both are thin horizontal bands, so a tall buffer buys nothing —
+     * and at 1/4 screen the pair needed 225 KB against ~235 KB of internal RAM,
+     * which failed once WiFi and the bounce buffer took their share and silently
+     * fell back to PSRAM.
+     *
+     * Sized down again from 1/16 to leave the record's 115 KB source sprite a
+     * contiguous internal block: with 28 KB buffers the largest free block was
+     * 118 KB, just short of source + band, and the source fell back to PSRAM
+     * costing ~16 ms/frame in the rotation. Internal RAM is the scarce
+     * resource on this board, and the rotation needs it more than LVGL does.
      *
      * The original code allocated H_RES * V_RES *bytes* but declared that many
      * *pixels* to lv_disp_draw_buf_init, a 2x under-allocation at RGB565 that
      * let LVGL write past the end of both buffers. */
     ESP_LOGI(LVGL_TAG, "Allocate LVGL draw buffers from internal SRAM");
-    const size_t draw_buf_px = EXAMPLE_LCD_H_RES * EXAMPLE_LCD_V_RES / 4;
+    const size_t draw_buf_px = EXAMPLE_LCD_H_RES * EXAMPLE_LCD_V_RES / 32;
     const size_t draw_buf_bytes = draw_buf_px * sizeof(lv_color_t);
 
     buf1 = heap_caps_malloc(draw_buf_bytes, MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA);
