@@ -11,6 +11,7 @@
 #include "LVGL_Driver.h"
 #include "Button_Driver.h"
 #include "Vinyl_UI.h"
+#include "Vinyl_Record.h"
 #include "Vinyl_Net.h"
 #include "GT911.h"
 #include "BAT_Driver.h"
@@ -123,6 +124,37 @@ static void Vinyl_SelfTest(lv_timer_t *t)
     if (pos >= DURATION_MS) {
         pos = 0;
         i = (i + 1) % 3;
+    }
+}
+
+/* Continuous record rotation, pinned to core 1.
+ *
+ * Its own task rather than an lv_timer: LVGL's handler runs on core 0 and its
+ * cadence is set by widget invalidation, which is the wrong pacing for smooth
+ * motion. Here the angle advances off the wall clock, so the spin rate is
+ * independent of how busy the UI thread is — and the doc's core split (render
+ * on one, everything else on the other) falls out naturally. */
+static void Vinyl_Render_Task(void *arg)
+{
+    const float deg_per_s = (float)VINYL_SPIN_DEG_PER_S;
+    int64_t last_us = esp_timer_get_time();
+    float angle = 0.0f;
+
+    while (1) {
+        const int64_t now_us = esp_timer_get_time();
+        const float dt = (float)(now_us - last_us) / 1000000.0f;
+        last_us = now_us;
+
+        if (Vinyl_UI_IsPlaying()) {
+            angle += deg_per_s * dt;
+            if (angle >= 360.0f) angle -= 360.0f;
+        }
+
+        /* Draw even while paused: the panel still needs the record present, and
+         * a static redraw is the same cost as a moving one. */
+        Vinyl_Record_Draw(angle);
+
+        vTaskDelay(pdMS_TO_TICKS(16));      /* ~60 Hz ceiling */
     }
 }
 

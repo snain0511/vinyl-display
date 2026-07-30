@@ -1,4 +1,5 @@
 #include "Vinyl_UI.h"
+#include "Vinyl_Frames.h"
 
 #include <string.h>
 #include <stdlib.h>
@@ -39,6 +40,10 @@ static const char *VINYL_TAG = "Vinyl";
 static lv_obj_t *scr;
 static lv_obj_t *disc;            /* rotating: holds the art canvas */
 static lv_obj_t *art_canvas;
+/* Displays the pre-rendered rotation frames, scaled up to the disc. Sits over
+ * the canvas, which becomes the off-screen source the frames are built from. */
+static lv_obj_t *spin_img;
+static const lv_img_dsc_t *last_frame;
 static lv_obj_t *sheen;           /* fixed highlight, must NOT rotate */
 static lv_obj_t *spindle;
 static lv_obj_t *ring_shadow;
@@ -112,19 +117,26 @@ static void meta_set_shown(bool shown);
  **********************/
 
 /* LVGL transform angles are in 0.1 degree units. */
-/* Rotate the canvas itself via the image API.
+/* Advance the spin by swapping to a pre-rendered frame.
  *
- * The style property `transform_angle` on a plain parent object does NOT
- * rotate a child image — it only transforms the container's geometry, so the
- * animation ran (angles advanced in the log) while the artwork sat perfectly
- * still. lv_img_set_angle is the call that actually re-samples the bitmap, and
- * a canvas IS an lv_img, so it can rotate itself. */
+ * No rotation happens here — lv_img_set_angle re-samples the whole 480 px
+ * bitmap on every call, which is PSRAM-bandwidth bound and was the entire
+ * cause of the jagged spin. Pointing the image at an already-rotated sprite is
+ * a bulk sequential blit instead, so cost is O(1) in the artwork.
+ *
+ * Falls back to live rotation only if the frame cache could not be allocated. */
 static void spin_exec_cb(void *obj, int32_t angle)
 {
-    /* Full 0.1-degree resolution. Quantising to whole degrees was an attempt to
-     * cut redraws, but it makes each visible step ten times larger — which is
-     * precisely the jaggedness being chased. With the transform loops in IRAM
-     * the redraw is affordable, so let every animation step through. */
+    const uint32_t step = ((uint32_t)(angle % 3600) * VINYL_FRAME_COUNT) / 3600;
+    const lv_img_dsc_t *frame = Vinyl_Frames_Get(step);
+
+    if (frame != NULL) {
+        if (frame != last_frame) {
+            lv_img_set_src(spin_img, frame);
+            last_frame = frame;
+        }
+        return;
+    }
     lv_img_set_angle((lv_obj_t *)obj, (int16_t)(angle % 3600));
 }
 
@@ -285,6 +297,40 @@ static void bake_timer_cb(lv_timer_t *t)
         lv_timer_del(bake_timer);
         bake_timer = NULL;
         lv_obj_invalidate(art_canvas);
+        /* Treated art is final — hand it to the LovyanGFX record, which does
+         * the rotation live. Box-filter down to the source sprite size: the
+         * rotation upscales it back, and sampling a smaller source is what
+         * keeps the per-frame cost inside the panel's bandwidth. */
+        if (Vinyl_Record_Ready()) {
+            static uint16_t *small;
+            if (small == NULL) {
+                small = heap_caps_malloc(
+                    (size_t)VINYL_RECORD_SRC_D * VINYL_RECORD_SRC_D * 2,
+                    MALLOC_CAP_SPIRAM);
+            }
+            if (small != NULL) {
+                const int ratio = VINYL_ART_D / VINYL_RECORD_SRC_D;   /* 2 */
+                for (int y = 0; y < VINYL_RECORD_SRC_D; y++) {
+                    const lv_color_t *r0 = &art_buf[(size_t)(y * ratio) * VINYL_ART_D];
+                    const lv_color_t *r1 = &art_buf[(size_t)(y * ratio + 1) * VINYL_ART_D];
+                    for (int x = 0; x < VINYL_RECORD_SRC_D; x++) {
+                        const int sx = x * ratio;
+                        /* Average the 2x2 block in 565 space, per channel. */
+                        const uint16_t a = r0[sx].full,     b = r0[sx + 1].full;
+                        const uint16_t c = r1[sx].full,     d = r1[sx + 1].full;
+                        const uint16_t rr = (((a >> 11) & 0x1F) + ((b >> 11) & 0x1F)
+                                           + ((c >> 11) & 0x1F) + ((d >> 11) & 0x1F)) >> 2;
+                        const uint16_t gg = (((a >> 5) & 0x3F) + ((b >> 5) & 0x3F)
+                                           + ((c >> 5) & 0x3F) + ((d >> 5) & 0x3F)) >> 2;
+                        const uint16_t bb = ((a & 0x1F) + (b & 0x1F)
+                                           + (c & 0x1F) + (d & 0x1F)) >> 2;
+                        small[y * VINYL_RECORD_SRC_D + x] =
+                            (uint16_t)((rr << 11) | (gg << 5) | bb);
+                    }
+                }
+                Vinyl_Record_SetArt(small);
+            }
+        }
         /* Fade the finished disc back up — the art swap is hidden behind this,
          * so a track change reads as a dissolve rather than a cut. */
         art_fade_to(LV_OPA_COVER);
@@ -396,7 +442,12 @@ static void build_disc(void)
 
     art_buf = heap_caps_malloc(VINYL_ART_BYTES, MALLOC_CAP_SPIRAM);
     if (art_buf == NULL) {
-        ESP_LOGE(VINYL_TAG, "no PSRAM for %u B disc canvas", (unsigned)VINYL_ART_BYTES);
+        /* Without the canvas there is no disc to build. Everything downstream
+         * assumes art_canvas exists — the spin animation, the bake, the fades —
+         * so bail out completely rather than leaving half a UI to dereference
+         * null later. The panel keeps the plain background and the log says why. */
+        ESP_LOGE(VINYL_TAG, "no PSRAM for %u B disc canvas — disc disabled",
+                 (unsigned)VINYL_ART_BYTES);
         return;
     }
     ESP_LOGI(VINYL_TAG, "disc canvas: %u B in PSRAM", (unsigned)VINYL_ART_BYTES);
@@ -412,15 +463,20 @@ static void build_disc(void)
     lv_canvas_set_buffer(art_canvas, art_buf, VINYL_ART_D, VINYL_ART_D,
                          LV_IMG_CF_TRUE_COLOR);
     lv_obj_center(art_canvas);
-    /* Spin about the disc centre.
-     *
-     * Antialiasing OFF deliberately: it makes lv_img sample four source pixels
-     * per output pixel, and at 480x480 that is ~920k PSRAM reads per frame —
-     * the panel cannot feed it, so the frame rate collapses and the rotation
-     * arrives in big angular jumps. Aliased sampling at a high frame rate looks
-     * far smoother than antialiased sampling at 5 fps. */
     lv_img_set_pivot(art_canvas, VINYL_ART_D / 2, VINYL_ART_D / 2);
-    lv_img_set_antialias(art_canvas, true);
+
+    /* The canvas is now only the SOURCE the rotation frames are rendered from —
+     * it is never shown. What the user sees is spin_img below. */
+    lv_obj_add_flag(art_canvas, LV_OBJ_FLAG_HIDDEN);
+
+    /* Displays pre-rendered frames, zoomed from the 240 px sprite up to the
+     * 480 px disc. lv_img zoom is a cheap scaled blit, not a resample of
+     * arbitrary geometry, so it stays within the panel's bandwidth. */
+    spin_img = lv_img_create(disc);
+    lv_obj_center(spin_img);
+    lv_img_set_zoom(spin_img, (256 * VINYL_DISC_D) / VINYL_FRAME_D);
+    lv_img_set_antialias(spin_img, false);
+    lv_obj_clear_flag(spin_img, LV_OBJ_FLAG_CLICKABLE);
     fill_placeholder();
 
     /* Fixed diagonal highlight. Sits on the screen, above the disc but below the
@@ -686,6 +742,9 @@ void Vinyl_UI_Init(void)
     lv_obj_clear_flag(scr, LV_OBJ_FLAG_SCROLLABLE);
 
     build_darken_lut();   /* before build_disc: the placeholder bake reads it */
+    if (!Vinyl_Frames_Init()) {
+        ESP_LOGW(VINYL_TAG, "frame cache unavailable — live rotation fallback");
+    }
     build_disc();
     build_ring();
     build_meta();
@@ -698,6 +757,13 @@ void Vinyl_UI_Init(void)
     /* One continuous rotation, looped. Driving the angle from an animation
      * rather than per-frame code keeps the spin independent of how often
      * metadata arrives. Paused by default — nothing is playing yet. */
+    /* build_disc() returns early if PSRAM could not supply the canvas; without
+     * it there is nothing to animate and every path below would deref null. */
+    if (art_canvas == NULL) {
+        ESP_LOGE(VINYL_TAG, "disc unavailable — UI running without artwork");
+        return;
+    }
+
     lv_anim_init(&spin_anim);
     lv_anim_set_var(&spin_anim, art_canvas);   /* the image, not its container */
     lv_anim_set_exec_cb(&spin_anim, spin_exec_cb);
@@ -748,6 +814,11 @@ void Vinyl_UI_SetPlaying(bool playing)
         lv_anim_del(art_canvas, spin_exec_cb);
     }
     spin_running = playing;
+}
+
+bool Vinyl_UI_IsPlaying(void)
+{
+    return spin_running;
 }
 
 void Vinyl_UI_SetPosition(uint32_t position_ms, uint32_t duration_ms)

@@ -1,3 +1,10 @@
 dependencies:
   idf: ">=4.4"
   lvgl/lvgl: "~8.2.0"
+  # M5GFX — the maintained LovyanGFX distribution in the ESP component registry
+  # (lovyan03/lovyangfx is Arduino/PlatformIO only). Same LGFX API: sprites,
+  # pushRotateZoom with anti-aliasing, Panel_ST7701 + Bus_RGB.
+  #
+  # Used for the spinning record; LVGL stays for the widget layer it is good at
+  # (text, progress arc, gesture events).
+  m5stack/m5gfx: "^0.2.9"

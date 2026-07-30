@@ -8,6 +8,8 @@ idf_component_register(
                               "QMI8658/QMI8658.c"
                               "SD_Card/SD_MMC.c"
                               "Vinyl_UI/Vinyl_UI.c"
+                              "Vinyl_UI/Vinyl_Frames.c"
+                              "Vinyl_UI/Vinyl_Record.cpp"
                               "Touch_Driver/GT911.c"
                               "Net/Vinyl_Net.c"
                               "Button_Driver/multi_button.c"
@@ -52,4 +54,5 @@ idf_component_register(
                                  esp_adc
                                  spi_flash
                                  lvgl__lvgl
+                                 m5stack__m5gfx
                         )

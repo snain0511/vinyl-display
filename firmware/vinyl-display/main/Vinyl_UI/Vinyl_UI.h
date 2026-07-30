@@ -26,12 +26,13 @@
 
 /* Visual spin rate, degrees per second.
  *
- * 20 deg/s, not 60. Rotating a 480 px canvas is PSRAM-bandwidth bound, so the
- * achievable frame rate is low and what the eye judges is degrees PER FRAME,
- * not degrees per second. At 60 deg/s each frame jumped several degrees and
- * read as stuttering; at 20 the same frame rate yields a third of the step and
- * looks smooth. It is also closer to a real 33 1/3 RPM record. */
-#define VINYL_SPIN_DEG_PER_S    20
+ * With 36 cached frames the disc can only ever show 10-degree steps, so the
+ * thing that decides whether motion reads as smooth is how long each step is
+ * held: the eye forgives a coarse step it sees briefly, and fixates on one it
+ * stares at. 8 deg/s holds each frame ~1.25 s and reads as a slow, deliberate
+ * turn rather than a stutter — and a real LP is 33 1/3 RPM at the label, which
+ * at this scale is a slow crawl anyway. Raise only alongside the frame count. */
+#define VINYL_SPIN_DEG_PER_S    8
 
 /* Pre-rotated frame cache in INTERNAL SRAM (the M2 approach, handoff §4.5).
  *
@@ -107,6 +108,10 @@ void Vinyl_UI_SetTrack(const vinyl_track_t *track);
 
 /* Play/pause the spin without disturbing other state. */
 void Vinyl_UI_SetPlaying(bool playing);
+
+/* Current playback state, read by the LovyanGFX render task to decide whether
+ * to advance the rotation angle. */
+bool Vinyl_UI_IsPlaying(void);
 
 /* Update just the elapsed position (progress ring). */
 void Vinyl_UI_SetPosition(uint32_t position_ms, uint32_t duration_ms);
