@@ -246,15 +246,30 @@ extern "C" bool Vinyl_Record_Init(void)
         heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
 
     /* Internal RAM the rest of the system must still have after we are done.
-     * WiFi is the demanding one: esp_wifi_init allocates its RX buffers from
-     * internal RAM only, and with the source sprite taking 115 KB it was left
-     * with 53 KB / 31 KB largest block and failed outright ("Expected to init
-     * 10 rx buffer, actual is 8"), boot-looping the board. WiFi is the entire
-     * data path, so it wins — the source sprite goes to PSRAM unless taking it
-     * internal would still leave this much behind. */
-    const size_t INTERNAL_RESERVE = 96 * 1024;
+     *
+     * Everything that initialises AFTER this point comes out of this budget,
+     * and it is a lot: LVGL's two draw buffers (~29 KB), the WebSocket server,
+     * and above all WiFi, whose esp_wifi_init allocates RX buffers from
+     * internal RAM only. Twice now an over-eager source sprite has starved it
+     * and boot-looped the board — at 53 KB left it failed with "Expected to
+     * init 10 rx buffer, actual is 8", and at 19 KB it aborted outright.
+     *
+     * 160 KB measured as what the remaining init actually consumes, with
+     * headroom. WiFi is the entire data path, so it wins every time: the
+     * source sprite goes to PSRAM unless taking it internal still leaves this
+     * much behind. */
+    const size_t INTERNAL_RESERVE = 160 * 1024;
 
-    if (internal_free < src_bytes + band_bytes + INTERNAL_RESERVE) {
+    /* Compare against TOTAL free internal, not the largest block: the largest
+     * block is what the source needs to fit in, but what WiFi needs afterwards
+     * can come from anywhere. Testing the sum against the largest block
+     * conflated the two and kept sending the source to PSRAM even when there
+     * was plenty of room. */
+    const size_t internal_total =
+        heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+
+    if (internal_free < src_bytes ||
+        internal_total < src_bytes + band_bytes + INTERNAL_RESERVE) {
         src_internal = false;
         src_sprite->setPsram(true);
     }
@@ -271,10 +286,10 @@ extern "C" bool Vinyl_Record_Init(void)
             return false;
         }
     }
-    ESP_LOGI(REC_TAG, "source sprite: %u B in %s (largest internal block %u B)",
+    ESP_LOGI(REC_TAG, "source sprite: %u B in %s (internal: %u B free, %u B largest)",
              (unsigned)src_bytes,
              src_internal ? "internal SRAM" : "PSRAM (fallback)",
-             (unsigned)internal_free);
+             (unsigned)internal_total, (unsigned)internal_free);
 
     /* Band buffer in internal SRAM — setPsram(false) is the whole point.
      * Falls back to PSRAM rather than giving up: a slower spin is still a
@@ -346,10 +361,65 @@ extern "C" bool Vinyl_Record_Init(void)
 extern "C" void Vinyl_Record_SetArt(const uint16_t *rgb565)
 {
     if (!ready || rgb565 == nullptr) return;
-    /* The incoming buffer is already the source sprite's exact geometry and
-     * format (RGB565 LE), so this is a straight copy. */
-    src_sprite->pushImage(0, 0, VINYL_RECORD_SRC_D, VINYL_RECORD_SRC_D,
-                          rgb565);
+
+    /* Bake the vignette into the source, once per track.
+     *
+     * This is correct only because the vignette is radially symmetric about
+     * the same centre the record rotates about: a given source pixel keeps its
+     * radius under rotation, so a radial function baked here lands at exactly
+     * the same radius on screen at every angle. It is NOT a shortcut that
+     * would work for any other overlay.
+     *
+     * Doing it here rather than per frame removes an entire ~16 ms pass over
+     * ~180k pixels from the render loop — the difference between ~16 FPS and
+     * clearing 40. The cost moves to a track change, where a few ms is
+     * invisible behind the art crossfade.
+     *
+     * Radii are expressed in SOURCE pixels, scaled from the disc's geometry,
+     * so this stays correct if the source resolution changes. */
+    uint16_t *dst = (uint16_t *)src_sprite->getBuffer();
+    if (dst == nullptr || vig_keep == nullptr) {
+        src_sprite->pushImage(0, 0, VINYL_RECORD_SRC_D, VINYL_RECORD_SRC_D,
+                              rgb565);
+        has_art = true;
+        return;
+    }
+
+    const int    sc    = VINYL_RECORD_SRC_D / 2;
+    /* disc r2 per source r2: (RECORD_D/SRC_D)^2, in 16.16 */
+    const int32_t r2_scale =
+        (int32_t)(((int64_t)VINYL_RECORD_D * VINYL_RECORD_D << 16) /
+                  ((int64_t)VINYL_RECORD_SRC_D * VINYL_RECORD_SRC_D));
+
+    for (int y = 0; y < VINYL_RECORD_SRC_D; y++) {
+        const int dy  = y - sc;
+        const int dy2 = dy * dy;
+        const uint8_t *bayer_row = bayer8[y & 7];
+        const uint16_t *s = rgb565 + (size_t)y * VINYL_RECORD_SRC_D;
+        uint16_t *d = dst + (size_t)y * VINYL_RECORD_SRC_D;
+
+        int dx = -sc;
+        int32_t r2 = dx * dx + dy2;
+
+        for (int x = 0; x < VINYL_RECORD_SRC_D; x++, r2 += (dx << 1) + 1, dx++) {
+            /* Source radius -> disc radius, so one LUT serves both spaces. */
+            const int32_t disc_r2 = (int32_t)(((int64_t)r2 * r2_scale) >> 16);
+            const int idx = disc_r2 >> VIG_R2_SHIFT;
+            const uint32_t k = vig_keep[idx < VIG_LEN ? idx : VIG_LEN - 1];
+
+            const uint16_t p = s[x];
+            if (k == VIG_ONE) { d[x] = p; continue; }
+
+            const uint32_t th = bayer_row[x & 7];
+            uint32_t r = (((p >> 11) & 0x1F) * k + (th << 6)) >> 12;
+            uint32_t g = (((p >>  5) & 0x3F) * k + (th << 6)) >> 12;
+            uint32_t b = (( p        & 0x1F) * k + (th << 6)) >> 12;
+            if (r > 31) r = 31;
+            if (g > 63) g = 63;
+            if (b > 31) b = 31;
+            d[x] = (uint16_t)((r << 11) | (g << 5) | b);
+        }
+    }
     has_art = true;
 }
 
@@ -424,95 +494,29 @@ extern "C" void Vinyl_Record_Draw(float angle_deg)
 
         const int64_t t_rot = esp_timer_get_time();
 
-        /* Vignette + spindle, as one pass over the band the rotation just
-         * produced.
+        /* Spindle hole only — the vignette is already baked into the source by
+         * Vinyl_Record_SetArt.
          *
-         * This is the part worth keeping from the hand-written rotator. The
-         * vignette is radially symmetric, so it does NOT rotate with the
-         * artwork — which means it must not be baked into the source. Baking
-         * it there also meant it had to survive the resample down to the
-         * source sprite, and it silently did not: the vignette vanished
-         * entirely once LVGL stopped drawing the disc.
+         * That works because the vignette is radially symmetric about the same
+         * centre the record turns about, so a source pixel keeps its radius
+         * under rotation and the baked falloff lands on the same screen radius
+         * at every angle. Applying it per frame instead measured ~16 ms over
+         * ~180k pixels, which is most of the budget between 16 FPS and 40.
          *
-         * Applied here it is exact at any source resolution, independent of
-         * the rotation, and costs one pass over pixels already hot in cache
-         * (the band is internal SRAM and was just written). */
+         * Only the rows that actually cross the spindle are touched. */
         for (int y = first; y <= last; y++) {
-            const int x0 = row_x0[y], x1 = row_x1[y];
-            uint16_t *dst = band + (size_t)(y - by) * VINYL_RECORD_D + x0;
-
-            const int dy  = y - c;
+            const int dy = y - c;
             const int dy2 = dy * dy;
+            if (dy2 >= spindle_r2) continue;
 
-            /* The row crosses the flat centre disc (k == VIG_ONE) in one
-             * contiguous run, because r2 is a parabola in dx. Solving for its
-             * bounds once per row lets the whole middle of the row be skipped
-             * without touching a pixel or a table — on a 480 px disc that is
-             * most of the row, and it is where the vignette does nothing. */
-            int flat_lo = x1 + 1, flat_hi = x0 - 1;
-            if (dy2 < vig_flat_r2) {
-                const int half = (int)sqrtf((float)(vig_flat_r2 - dy2));
-                flat_lo = c - half;
-                flat_hi = c + half;
-                if (flat_lo < x0) flat_lo = x0;
-                if (flat_hi > x1) flat_hi = x1;
-            }
+            const int x0 = row_x0[y], x1 = row_x1[y];
+            uint16_t *dst = band + (size_t)(y - by) * VINYL_RECORD_D;
 
-            const uint8_t *bayer_row = bayer8[y & 7];
-
-            /* Three segments: darken left of the flat zone, skip the flat
-             * zone, darken right of it. Written as an explicit lambda over a
-             * range rather than one loop with a skip, because carrying the
-             * running r2 across a jump is easy to get subtly wrong.
-             *
-             * r2 for consecutive dx differs by (2*dx + 1), so within a segment
-             * it is carried incrementally and the loop has no multiply. */
-            auto shade = [&](int xa, int xb) {
-                if (xa > xb) return;
-                int dx = xa - c;
-                int32_t r2 = dx * dx + dy2;
-                uint16_t *p_dst = dst + (xa - x0);
-
-                for (int x = xa; x <= xb; x++, r2 += (dx << 1) + 1, dx++) {
-                    /* Spindle hole: a real 45 has one, and it also covers the
-                     * centre pixels where rotation has no meaningful sample. */
-                    if (r2 <= spindle_r2) { *p_dst++ = 0; continue; }
-
-                    const uint32_t k = vig_keep[r2 >> VIG_R2_SHIFT];
-                    const uint16_t p = *p_dst;
-
-                    /* Scale each channel by k, then quantise ONCE with the
-                     * Bayer threshold participating in the bit-drop. Staying in
-                     * 565 avoids the argb8888 round-trip, and the dither is
-                     * what stops the ramp banding into concentric rings — the
-                     * exact artifact this pipeline was built to defeat.
-                     *
-                     * 12 bits of keep minus 6 of Bayer leaves 6 fractional
-                     * bits, so the threshold enters at the channel's own LSB. */
-                    const uint32_t th = bayer_row[x & 7];
-
-                    uint32_t r = (((p >> 11) & 0x1F) * k + (th << 6)) >> 12;
-                    uint32_t g = (((p >>  5) & 0x3F) * k + (th << 6)) >> 12;
-                    uint32_t b = (( p        & 0x1F) * k + (th << 6)) >> 12;
-                    if (r > 31) r = 31;
-                    if (g > 63) g = 63;
-                    if (b > 31) b = 31;
-                    *p_dst++ = (uint16_t)((r << 11) | (g << 5) | b);
-                }
-            };
-
-            shade(x0, flat_lo - 1);
-            shade(flat_hi + 1, x1);
-
-            /* The spindle lives inside the flat zone, which shade() skips, so
-             * punch it separately. Only the few rows that actually cross it. */
-            if (dy2 < spindle_r2) {
-                const int half = (int)sqrtf((float)(spindle_r2 - dy2));
-                int sa = c - half, sb = c + half;
-                if (sa < x0) sa = x0;
-                if (sb > x1) sb = x1;
-                for (int x = sa; x <= sb; x++) dst[x - x0] = 0;
-            }
+            const int half = (int)sqrtf((float)(spindle_r2 - dy2));
+            int sa = c - half, sb = c + half;
+            if (sa < x0) sa = x0;
+            if (sb > x1) sb = x1;
+            for (int x = sa; x <= sb; x++) dst[x] = 0;
         }
 
         const int64_t t1 = esp_timer_get_time();

@@ -32,7 +32,7 @@ extern "C" {
  * the detail of the original 240 px source while staying well clear of that
  * floor. The treated art is box-filtered down to this size in Vinyl_UI.c —
  * critically, AFTER the vignette bake, so the treatment survives. */
-#define VINYL_RECORD_SRC_D  360
+#define VINYL_RECORD_SRC_D  256
 
 /* Rows per render band. The disc is composited and pushed a band at a time so
  * the destination lives in internal SRAM instead of PSRAM — see the comment on

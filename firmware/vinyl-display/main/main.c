@@ -139,6 +139,11 @@ static void Vinyl_SelfTest(lv_timer_t *t)
  * motion. Here the angle advances off the wall clock, so the spin rate is
  * independent of how busy the UI thread is — and the doc's core split (render
  * on one, everything else on the other) falls out naturally. */
+/* Target frame period. 20 ms is 50 Hz — above the 40 FPS goal with margin, and
+ * there is no point aiming higher: the panel is driven at ~70 Hz and the eye
+ * cannot see past it on a slowly turning disc. */
+#define FRAME_BUDGET_US   20000
+
 static void Vinyl_Render_Task(void *arg)
 {
     const float deg_per_s = (float)VINYL_SPIN_DEG_PER_S;
@@ -181,9 +186,20 @@ static void Vinyl_Render_Task(void *arg)
             report_us = now_us;
         }
 
-        /* Pace to ~60 Hz. If a draw overruns this the delay still yields one
-         * tick, so the task can never starve core 1. */
-        vTaskDelay(pdMS_TO_TICKS(16));
+        /* Sleep only for the time the frame did NOT use.
+         *
+         * A flat vTaskDelay(16) here was a hard ~25 FPS ceiling: it was added
+         * *after* a draw that already took ~23 ms, so every frame cost draw +
+         * 16 ms whatever the render loop achieved. Measuring from the top of
+         * the frame makes the delay take up the slack instead of adding to it,
+         * and a fast frame now actually shows up as a higher rate.
+         *
+         * Always yields at least one tick — the task must never starve core 1,
+         * and at 1000 Hz FreeRTOS that costs at most 1 ms. */
+        const int64_t frame_us = esp_timer_get_time() - now_us;
+        int32_t sleep_ms = (int32_t)((FRAME_BUDGET_US - frame_us) / 1000);
+        if (sleep_ms < 1) sleep_ms = 1;
+        vTaskDelay(pdMS_TO_TICKS(sleep_ms));
     }
 }
 
