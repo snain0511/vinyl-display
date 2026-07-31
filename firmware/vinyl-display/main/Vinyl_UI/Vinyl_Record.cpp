@@ -36,6 +36,7 @@
 #include <lgfx/v1/LGFX_Sprite.hpp>
 #include "esp_heap_caps.h"
 #include "esp_log.h"
+#include "esp_attr.h"
 #include "esp_lcd_panel_ops.h"
 
 static const char *REC_TAG = "VinylRecord";
@@ -72,6 +73,111 @@ float current_angle = 0.0f;
  * render task; a plain int is fine, since a torn read cannot happen on a
  * 32-bit aligned word and a frame late either way is invisible. */
 volatile int bottom_reserve = 0;
+
+/* ── Vignette ───────────────────────────────────────────────────────────────
+ *
+ * A per-radius KEEP factor, applied to every pixel as it is written. The disc
+ * is centred and the vignette is radially symmetric, which means it does not
+ * rotate with the artwork — so it does NOT belong in the source bitmap. Baking
+ * it into the art (the old approach) meant it had to survive the resample down
+ * to the source sprite, and it silently did not.
+ *
+ * Applied here instead, in the rotation's own write loop: it costs one table
+ * lookup and three multiplies per pixel on data already in registers, and it
+ * is exact regardless of source resolution.
+ *
+ * 5 bits of index per unit radius (r << 5) so the ramp is finer than the eye
+ * or the 565 quantiser can resolve — an integer-radius table produced visible
+ * concentric steps, which is the artifact this whole pipeline exists to avoid.
+ */
+/* One entry per r2/VIG_R2_STEP, as a POWER OF TWO so the index is a shift.
+ *
+ * A divide here was measured at ~34 ms/frame for the vignette pass alone —
+ * more than the rotation it decorates. r2 grows fastest at the rim where the
+ * ramp lives, so even a coarse step in r2 is fine radial resolution out there,
+ * which is the only place the curve is not flat. */
+constexpr int VIG_R2_SHIFT = 3;                  /* step of 8 */
+constexpr int VIG_LEN =
+    (((VINYL_RECORD_D / 2) * (VINYL_RECORD_D / 2)) >> VIG_R2_SHIFT) + 2;
+/* 0..4096, a 12-bit keep factor. 6 bits was not enough: the factor itself
+ * became the coarsest step in the chain and re-quantised the ramp before the
+ * dither could hide anything. The factor must be finer than the LSB it is
+ * eventually rounded to.
+ *
+ * Indexed by r SQUARED, not by r. Indexing by radius needs a sqrt per pixel,
+ * and at ~180k pixels a frame that alone cost ~100 ms — measured, 7 FPS. r2 is
+ * already computed for the disc bounds test, so this makes the vignette free
+ * beyond the load itself. The table is correspondingly non-linear in r, which
+ * costs nothing: it is built once from the same smootherstep curve. */
+uint16_t *vig_keep = nullptr;
+constexpr uint32_t VIG_ONE = 4096;
+
+/* r2 below which the vignette is exactly 1.0 — the flat centre. Computed at
+ * init from the same curve, so the two can never disagree. Rows skip this
+ * span wholesale instead of looking up a table entry that means "do nothing"
+ * for what is most of the disc. */
+int32_t vig_flat_r2 = 0;
+
+/* Where the falloff starts, as a fraction of the disc radius, and how dark the
+ * rim gets. Tuned to leave the album art untouched across the middle and put
+ * the whole ramp in the outer third — a vignette that starts too early reads
+ * as a grey wash over the artwork rather than as a lit object. */
+constexpr float VIG_START_FRAC = 0.62f;
+constexpr float VIG_RIM_KEEP   = 0.06f;   /* 6% brightness at the very rim */
+
+/* 8x8 Bayer, scaled to the fractional bits the blend carries.
+ *
+ * Not optional. A smooth RGB565 ramp quantises into visible concentric rings —
+ * this project already fought that battle in the LVGL bake, and the same
+ * physics apply here. The keep factor is carried with 8 fractional bits and
+ * the threshold participates in the single quantisation back to 5/6 bits, so
+ * each channel is dithered at its own LSB. */
+const uint8_t bayer8[8][8] = {
+    {  0, 32,  8, 40,  2, 34, 10, 42 },
+    { 48, 16, 56, 24, 50, 18, 58, 26 },
+    { 12, 44,  4, 36, 14, 46,  6, 38 },
+    { 60, 28, 52, 20, 62, 30, 54, 22 },
+    {  3, 35, 11, 43,  1, 33,  9, 41 },
+    { 51, 19, 59, 27, 49, 17, 57, 25 },
+    { 15, 47,  7, 39, 13, 45,  5, 37 },
+    { 63, 31, 55, 23, 61, 29, 53, 21 },
+};
+
+void build_vignette()
+{
+    if (vig_keep != nullptr) return;
+    vig_keep = (uint16_t *)heap_caps_malloc(VIG_LEN * sizeof(uint16_t),
+                                            MALLOC_CAP_INTERNAL);
+    if (vig_keep == nullptr) return;
+
+    const float r_max  = (float)(VINYL_RECORD_D / 2);
+    const float r_stop = r_max * VIG_START_FRAC;
+
+    for (int i = 0; i < VIG_LEN; i++) {
+        /* Index is r2>>shift, so recover r once here rather than per pixel. */
+        const float r = sqrtf((float)(i << VIG_R2_SHIFT));
+        float keep = 1.0f;
+        if (r > r_stop) {
+            float t = (r - r_stop) / (r_max - r_stop);
+            if (t > 1.0f) t = 1.0f;
+            /* Smootherstep: zero slope at both ends, so neither the onset nor
+             * the rim shows a crease. */
+            const float s = t * t * t * (t * (t * 6.0f - 15.0f) + 10.0f);
+            keep = 1.0f - s * (1.0f - VIG_RIM_KEEP);
+        }
+        int k = (int)(keep * (float)VIG_ONE + 0.5f);
+        if (k < 0) k = 0; else if (k > (int)VIG_ONE) k = (int)VIG_ONE;
+        vig_keep[i] = (uint16_t)k;
+    }
+
+    /* Largest r2 whose entry is still fully bright, taken from the table
+     * itself so the fast-path skip and the curve cannot drift apart. */
+    vig_flat_r2 = 0;
+    for (int i = 0; i < VIG_LEN; i++) {
+        if (vig_keep[i] < VIG_ONE) break;
+        vig_flat_r2 = i << VIG_R2_SHIFT;
+    }
+}
 
 /* Per-row horizontal span of the inscribed circle, precomputed at init.
  *
@@ -202,6 +308,13 @@ extern "C" bool Vinyl_Record_Init(void)
     src_sprite->fillScreen(TFT_BLACK);
 
     build_spans();
+    build_vignette();
+    if (vig_keep == nullptr) {
+        ESP_LOGE(REC_TAG, "vignette LUT alloc failed (%d B)", VIG_LEN);
+        band_sprite->deleteSprite();  delete band_sprite;  band_sprite = nullptr;
+        src_sprite->deleteSprite();   delete src_sprite;   src_sprite  = nullptr;
+        return false;
+    }
 
     /* Paint the whole panel black once. Per-frame pushes only cover the disc's
      * rows, so the corners outside the circle are written here and never
@@ -254,19 +367,28 @@ extern "C" void Vinyl_Record_Draw(float angle_deg)
     if (!ready) return;
     current_angle = angle_deg;
 
-    /* 1.0 now that the source is full-size — the rotation is a pure rotate with
-     * no resampling scale, which is both faster and sharper. */
+    const int off = (VINYL_DISPLAY_D - VINYL_RECORD_D) / 2;
+    uint16_t *const band = (uint16_t *)band_sprite->getBuffer();
+    const uint16_t *const src = (const uint16_t *)src_sprite->getBuffer();
+    if (band == nullptr || src == nullptr || vig_keep == nullptr) return;
+
+    uint32_t us_rot = 0, us_vig = 0, us_push = 0;
+
+    /* LGFX does the rotation, not hand-written C.
+     *
+     * A scalar inverse-affine loop was written and measured here: 13 FPS
+     * against LGFX's 19-26 for the same geometry, because LGFX's inner loops
+     * are hand-tuned per colour depth and this cannot be matched in portable
+     * C. What was worth keeping from that attempt is the vignette, which runs
+     * as a separate pass below.
+     *
+     * The AA variant is still avoided — it blends every pixel through
+     * argb8888 and measured 189 ms/frame, 8x slower, for a difference nobody
+     * can see on a disc that is turning. */
     const float zoom = (float)VINYL_RECORD_D / (float)VINYL_RECORD_SRC_D;
-    const int   off  = (VINYL_DISPLAY_D - VINYL_RECORD_D) / 2;
-    const uint16_t *buf = (const uint16_t *)band_sprite->getBuffer();
+    const int   c    = VINYL_RECORD_D / 2;
+    const int32_t spindle_r2 = SPINDLE_R * SPINDLE_R;
 
-    uint32_t us_clear = 0, us_rot = 0, us_push = 0;
-
-    /* One band at a time: clear it, rotate the disc into it, push it. The
-     * rotation is given a pivot shifted up by the band's origin, so each pass
-     * renders the slice of the full 480 px disc that belongs to this band —
-     * geometry is identical to compositing the whole disc, but the working set
-     * is a few tens of KB of internal SRAM instead of 450 KB of PSRAM. */
     /* While the metadata overlay is up, LVGL owns the bottom strip. Stopping
      * short of it is what keeps the two renderers off each other's pixels. */
     const int y_limit = VINYL_RECORD_D - bottom_reserve;
@@ -284,29 +406,116 @@ extern "C" void Vinyl_Record_Draw(float angle_deg)
         }
         if (first < 0) continue;
 
-        int64_t t0 = esp_timer_get_time();
-        /* Clear only the rows this band will actually show. */
-        for (int y = by; y < by + band_h; y++) {
+        const int64_t t0 = esp_timer_get_time();
+
+        /* Clear only the rows this band will show, then rotate into it. The
+         * pivot is shifted up by the band origin, which is what selects this
+         * slice of the full 480 px disc. */
+        for (int y = first; y <= last; y++) {
             const int x0 = row_x0[y], x1 = row_x1[y];
-            if (x1 < x0) continue;
             band_sprite->fillRect(x0, y - by, x1 - x0 + 1, 1, TFT_BLACK);
         }
-        int64_t t1 = esp_timer_get_time();
 
-        /* Pivot shifted by -by: the destination y of the disc centre moves up
-         * as we walk down the disc, which is what selects this slice. */
         src_sprite->pushRotateZoom(band_sprite,
                                    VINYL_RECORD_D / 2.0f,
                                    VINYL_RECORD_D / 2.0f - (float)by,
                                    angle_deg, zoom, zoom,
                                    TFT_BLACK);
 
-        /* Spindle hole. Drawn per band with the same shifted centre, so the
-         * band holding the middle of the disc gets its share of the circle. */
-        band_sprite->fillCircle(VINYL_RECORD_D / 2,
-                                VINYL_RECORD_D / 2 - by,
-                                SPINDLE_R, TFT_BLACK);
-        int64_t t2 = esp_timer_get_time();
+        const int64_t t_rot = esp_timer_get_time();
+
+        /* Vignette + spindle, as one pass over the band the rotation just
+         * produced.
+         *
+         * This is the part worth keeping from the hand-written rotator. The
+         * vignette is radially symmetric, so it does NOT rotate with the
+         * artwork — which means it must not be baked into the source. Baking
+         * it there also meant it had to survive the resample down to the
+         * source sprite, and it silently did not: the vignette vanished
+         * entirely once LVGL stopped drawing the disc.
+         *
+         * Applied here it is exact at any source resolution, independent of
+         * the rotation, and costs one pass over pixels already hot in cache
+         * (the band is internal SRAM and was just written). */
+        for (int y = first; y <= last; y++) {
+            const int x0 = row_x0[y], x1 = row_x1[y];
+            uint16_t *dst = band + (size_t)(y - by) * VINYL_RECORD_D + x0;
+
+            const int dy  = y - c;
+            const int dy2 = dy * dy;
+
+            /* The row crosses the flat centre disc (k == VIG_ONE) in one
+             * contiguous run, because r2 is a parabola in dx. Solving for its
+             * bounds once per row lets the whole middle of the row be skipped
+             * without touching a pixel or a table — on a 480 px disc that is
+             * most of the row, and it is where the vignette does nothing. */
+            int flat_lo = x1 + 1, flat_hi = x0 - 1;
+            if (dy2 < vig_flat_r2) {
+                const int half = (int)sqrtf((float)(vig_flat_r2 - dy2));
+                flat_lo = c - half;
+                flat_hi = c + half;
+                if (flat_lo < x0) flat_lo = x0;
+                if (flat_hi > x1) flat_hi = x1;
+            }
+
+            const uint8_t *bayer_row = bayer8[y & 7];
+
+            /* Three segments: darken left of the flat zone, skip the flat
+             * zone, darken right of it. Written as an explicit lambda over a
+             * range rather than one loop with a skip, because carrying the
+             * running r2 across a jump is easy to get subtly wrong.
+             *
+             * r2 for consecutive dx differs by (2*dx + 1), so within a segment
+             * it is carried incrementally and the loop has no multiply. */
+            auto shade = [&](int xa, int xb) {
+                if (xa > xb) return;
+                int dx = xa - c;
+                int32_t r2 = dx * dx + dy2;
+                uint16_t *p_dst = dst + (xa - x0);
+
+                for (int x = xa; x <= xb; x++, r2 += (dx << 1) + 1, dx++) {
+                    /* Spindle hole: a real 45 has one, and it also covers the
+                     * centre pixels where rotation has no meaningful sample. */
+                    if (r2 <= spindle_r2) { *p_dst++ = 0; continue; }
+
+                    const uint32_t k = vig_keep[r2 >> VIG_R2_SHIFT];
+                    const uint16_t p = *p_dst;
+
+                    /* Scale each channel by k, then quantise ONCE with the
+                     * Bayer threshold participating in the bit-drop. Staying in
+                     * 565 avoids the argb8888 round-trip, and the dither is
+                     * what stops the ramp banding into concentric rings — the
+                     * exact artifact this pipeline was built to defeat.
+                     *
+                     * 12 bits of keep minus 6 of Bayer leaves 6 fractional
+                     * bits, so the threshold enters at the channel's own LSB. */
+                    const uint32_t th = bayer_row[x & 7];
+
+                    uint32_t r = (((p >> 11) & 0x1F) * k + (th << 6)) >> 12;
+                    uint32_t g = (((p >>  5) & 0x3F) * k + (th << 6)) >> 12;
+                    uint32_t b = (( p        & 0x1F) * k + (th << 6)) >> 12;
+                    if (r > 31) r = 31;
+                    if (g > 63) g = 63;
+                    if (b > 31) b = 31;
+                    *p_dst++ = (uint16_t)((r << 11) | (g << 5) | b);
+                }
+            };
+
+            shade(x0, flat_lo - 1);
+            shade(flat_hi + 1, x1);
+
+            /* The spindle lives inside the flat zone, which shade() skips, so
+             * punch it separately. Only the few rows that actually cross it. */
+            if (dy2 < spindle_r2) {
+                const int half = (int)sqrtf((float)(spindle_r2 - dy2));
+                int sa = c - half, sb = c + half;
+                if (sa < x0) sa = x0;
+                if (sb > x1) sb = x1;
+                for (int x = sa; x <= sb; x++) dst[x - x0] = 0;
+            }
+        }
+
+        const int64_t t1 = esp_timer_get_time();
 
         /* Push straight away rather than accumulating a whole frame: the panel
          * DMA for this band overlaps the CPU rotating the next one.
@@ -317,17 +526,17 @@ extern "C" void Vinyl_Record_Draw(float angle_deg)
             esp_lcd_panel_draw_bitmap(panel_handle,
                                       off, off + first,
                                       off + VINYL_RECORD_D, off + last + 1,
-                                      buf + (size_t)(first - by) * VINYL_RECORD_D);
+                                      band + (size_t)(first - by) * VINYL_RECORD_D);
             Vinyl_Panel_Unlock();
         }
-        int64_t t3 = esp_timer_get_time();
+        const int64_t t2 = esp_timer_get_time();
 
-        us_clear += (uint32_t)(t1 - t0);
-        us_rot   += (uint32_t)(t2 - t1);
-        us_push  += (uint32_t)(t3 - t2);
+        us_rot  += (uint32_t)(t_rot - t0);
+        us_vig  += (uint32_t)(t1 - t_rot);
+        us_push += (uint32_t)(t2 - t1);
     }
 
-    vinyl_rec_us_clear = us_clear;
+    vinyl_rec_us_clear = us_vig;   /* reported as the vignette stage */
     vinyl_rec_us_rot   = us_rot;
     vinyl_rec_us_push  = us_push;
 }

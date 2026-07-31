@@ -216,43 +216,24 @@ static void bake_band(int y_start, int y_end)
                 while ((d4 + 1) * (d4 + 1) <= d2_16) d4++;
             }
 
-            /* Full-precision darken, dithered at the repack — the browser-
-             * mockup pipeline, ported. lv_color_mix's fast RGB565 path crushes
-             * the mix amount itself to 5 bits, which quantised the ramp into
-             * rings no matter how fine the LUT was. Instead: expand 565 to
-             * 8-bit per channel, scale by the continuous vignette factor, then
-             * apply the Bayer threshold exactly where the low bits are dropped
-             * going back to 565. Each channel is dithered at its own LSB. */
-            /* Every disc pixel takes the identical path — even where darkening
-             * is zero. Skipping the flat zone once traced a half-LSB bias
-             * circle at the flat/ramp boundary; uniform bias is invisible bias.
+            /* The vignette is NOT applied here any more.
              *
-             * Precision discipline, end to end: expand 565 -> 8 bit, multiply
-             * by the 16-bit keep factor, and carry the product at 8 fractional
-             * bits all the way to the ONE quantisation, where the full 6-bit
-             * Bayer threshold participates in the bit-drop. Nothing upstream
-             * of that drop is coarser than the panel's own LSB. */
-            const uint32_t k = keep_lut[d4];               /* 0..65535 */
-            const uint16_t raw = row[x].full;
-
-            uint32_t r8 = ((raw >> 11) & 0x1F) << 3;  r8 |= r8 >> 5;
-            uint32_t g8 = ((raw >> 5)  & 0x3F) << 2;  g8 |= g8 >> 6;
-            uint32_t b8 = ( raw        & 0x1F) << 3;  b8 |= b8 >> 5;
-
-            const uint32_t th4 = (uint32_t)bayer8[y & 7][x & 7] << 2; /* 0..252 */
-
-            const uint32_t rv = (r8 * k) >> 8;             /* value * 256 */
-            const uint32_t gv = (g8 * k) >> 8;
-            const uint32_t bv = (b8 * k) >> 8;
-
-            uint32_t r5 = ((rv * 31) / 255 + th4) >> 8;    /* one dithered drop */
-            uint32_t g6 = ((gv * 63) / 255 + th4) >> 8;
-            uint32_t b5 = ((bv * 31) / 255 + th4) >> 8;
-            if (r5 > 31) r5 = 31;
-            if (g6 > 63) g6 = 63;
-            if (b5 > 31) b5 = 31;
-
-            row[x].full = (uint16_t)((r5 << 11) | (g6 << 5) | b5);
+             * It is radially symmetric, so it must not rotate with the artwork
+             * — and baking it into the source meant it had to survive the
+             * resample down to the record's source sprite, which it did not:
+             * once LVGL stopped drawing the disc the vignette disappeared
+             * entirely. Vinyl_Record.cpp now applies it per pixel as the
+             * rotation writes each destination pixel, where it is exact at any
+             * source resolution and costs a table lookup.
+             *
+             * This pass is left as the round mask only (the `d2 > r2_outer`
+             * branch above), which the record's own bounds check duplicates but
+             * which keeps the LVGL canvas correct for anything that samples it.
+             *
+             * The dithering that used to live here has moved with the vignette;
+             * see the Bayer blend in Vinyl_Record.cpp. It is still needed —
+             * RGB565 ramps band into concentric rings without it. */
+            (void)d4;
         }
     }
 }

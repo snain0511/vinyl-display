@@ -172,7 +172,7 @@ static void Vinyl_Render_Task(void *arg)
             const float fps = frames * 1000000.0f / (float)(now_us - report_us);
             extern uint32_t vinyl_rec_us_clear, vinyl_rec_us_rot, vinyl_rec_us_push;
             ESP_LOGI(MAIN_TAG,
-                     "record: %.1f FPS, %u us/frame (clear %u, rotate %u, push %u)",
+                     "record: %.1f FPS, %u us/frame (vignette %u, rotate %u, push %u)",
                      fps, (unsigned)(draw_us_total / (frames ? frames : 1)),
                      (unsigned)vinyl_rec_us_clear, (unsigned)vinyl_rec_us_rot,
                      (unsigned)vinyl_rec_us_push);
