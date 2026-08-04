@@ -57,29 +57,17 @@ static bool        have_art;
 static lv_timer_t *bake_timer;
 static int         bake_y;
 
-/* Per-pixel-alpha gradient strip behind the track text (PSRAM, built once). */
-static uint8_t    *scrim_buf;
+/* The scrim's alpha buffer is gone: the record draws that ramp now, in the same
+ * pass as the disc, so there is no second renderer to seam against. */
 
 /* The rotated artwork beneath that gradient, refreshed from the record while
  * the overlay is up so the scrim's alpha has something real to blend against. */
-static lv_color_t *strip_buf;
-static lv_obj_t   *strip_canvas;
-static lv_timer_t *strip_timer;
-static lv_obj_t   *scrim_canvas;   /* faded individually — see meta_opa_exec_cb */
+/* How far the record's scrim is currently revealed, 0..256. Mirrored here so an
+ * interrupted fade can continue from where it is instead of snapping. */
+static int32_t scrim_reveal_now;
 
-/* 8x8 Bayer threshold matrix, shared by every gradient in this file. LVGL's
- * RGB565 blend paths quantise both colour (5/6 bits) and mix amounts (5 bits);
- * ordered dithering at the point of quantisation is what keeps ramps smooth. */
-static const uint8_t bayer8[8][8] = {
-    {  0, 32,  8, 40,  2, 34, 10, 42 },
-    { 48, 16, 56, 24, 50, 18, 58, 26 },
-    { 12, 44,  4, 36, 14, 46,  6, 38 },
-    { 60, 28, 52, 20, 62, 30, 54, 22 },
-    {  3, 35, 11, 43,  1, 33,  9, 41 },
-    { 51, 19, 59, 27, 49, 17, 57, 25 },
-    { 15, 47,  7, 39, 13, 45,  5, 37 },
-    { 63, 31, 55, 23, 61, 29, 53, 21 },
-};
+/* The Bayer matrix lives in Vinyl_Record.cpp now, with the two gradients that
+ * use it — the vignette and the text scrim are both composited by the record. */
 
 /* Last-applied state, so setters can diff and avoid needless invalidation. */
 static vinyl_track_t last_track;
@@ -465,68 +453,18 @@ static void build_meta(void)
      * 116 tall: the strip top sits at y=364, eight rows ABOVE the title's top —
      * the black rises from the bottom edge, reaches the text, and stops. The
      * taller strips all read as a faint grey box floating above the title. */
-    const int scrim_w = VINYL_DISC_D;
-    const int scrim_h = META_SCRIM_H;
-
-    /* The artwork UNDER the scrim, refreshed from the record every frame the
-     * overlay is visible (see meta_strip_timer_cb).
+    /* No scrim canvas and no artwork strip here: the RECORD draws the shadow,
+     * as part of the same pass that draws the disc.
      *
-     * This is the piece that was missing. At lvgl-final LVGL drew the whole
-     * disc, so the scrim's alpha had artwork to blend against for free. The
-     * record draws the disc straight to the panel now, which left LVGL's draw
-     * buffer empty under the strip — the alpha composited over nothing and the
-     * scrim read as a solid black box. Painting the rotated strip back into an
-     * LVGL canvas restores exactly the situation the design was tuned for. */
-    strip_buf = heap_caps_malloc((size_t)scrim_w * scrim_h * sizeof(lv_color_t),
-                                 MALLOC_CAP_SPIRAM);
-    if (strip_buf != NULL) {
-        memset(strip_buf, 0, (size_t)scrim_w * scrim_h * sizeof(lv_color_t));
-        strip_canvas = lv_canvas_create(meta_layer);
-        lv_canvas_set_buffer(strip_canvas, strip_buf, scrim_w, scrim_h,
-                             LV_IMG_CF_TRUE_COLOR);
-        lv_obj_align(strip_canvas, LV_ALIGN_BOTTOM_MID, 0, 0);
-        lv_obj_clear_flag(strip_canvas, LV_OBJ_FLAG_CLICKABLE);
-    }
-
-    scrim_buf = heap_caps_malloc((size_t)scrim_w * scrim_h * 3, MALLOC_CAP_SPIRAM);
-    if (scrim_buf != NULL) {
-        uint8_t *p = scrim_buf;
-        for (int y = 0; y < scrim_h; y++) {
-            /* 0 at the top of the strip -> opaque at the bottom edge.
-             * Smootherstep for a zero-slope onset, then gamma 1.7 to keep the
-             * whisper zone SHORT: rows hovering at alpha 1..7 are the ones the
-             * blend crush and dither turn into a visible speckle veil with a
-             * straight top edge. Init-time float is fine — 116 rows, once. */
-            const float t = (float)y / (float)(scrim_h - 1);
-            const float s = t * t * t * (t * (t * 6.0f - 15.0f) + 10.0f);
-            uint32_t a32 = (uint32_t)(255.0f * powf(s, 1.7f) + 0.5f);
-            if (a32 > 255) a32 = 255;
-            for (int x = 0; x < scrim_w; x++) {
-                /* Dither the alpha per pixel — LVGL's blend crushes mix
-                 * amounts to 5 bits, and undithered that reads as bands that
-                 * crawl during the fade. Rows at exactly zero stay untouched
-                 * (dithering them painted a speckle veil with a hard top
-                 * edge), but every nonzero row IS dithered: exempting the
-                 * whisper zone just moved the hard line down to where the
-                 * dither switched on. With the gamma-steepened curve the
-                 * nonzero whisper rows are few, so the onset reads as a short
-                 * organic noise transition rather than a line. */
-                int a = (int)a32;
-                if (a32 >= 1) {
-                    a += ((int)bayer8[y & 7][x & 7] >> 3) - 4;
-                    if (a < 0) a = 0; else if (a > 255) a = 255;
-                }
-                *p++ = 0x00;         /* black, RGB565 low byte */
-                *p++ = 0x00;         /* black, RGB565 high byte */
-                *p++ = (uint8_t)a;   /* per-pixel alpha */
-            }
-        }
-        scrim_canvas = lv_canvas_create(meta_layer);
-        lv_canvas_set_buffer(scrim_canvas, scrim_buf, scrim_w, scrim_h,
-                             LV_IMG_CF_TRUE_COLOR_ALPHA);
-        lv_obj_align(scrim_canvas, LV_ALIGN_BOTTOM_MID, 0, 0);
-        lv_obj_clear_flag(scrim_canvas, LV_OBJ_FLAG_CLICKABLE);
-    }
+     * Both previous attempts split the disc between two renderers — the record
+     * above a reserved strip, LVGL below — and photographs of the panel showed
+     * why that can never work: a hard horizontal seam across the artwork, with
+     * a rectangular slab of stale, rotation-misaligned art beneath it. The two
+     * renderers cannot agree on an angle, and no amount of invalidation tuning
+     * fixes that.
+     *
+     * LVGL keeps only the two labels, which sit on top of whatever the record
+     * has drawn and need no blending. */
 
     title_label = lv_label_create(meta_layer);
     lv_obj_set_width(title_label, 330);
@@ -570,8 +508,6 @@ static void meta_opa_exec_cb(void *obj, int32_t opa)
 {
     LV_UNUSED(obj);
     const lv_opa_t o = (lv_opa_t)opa;
-    if (scrim_canvas) lv_obj_set_style_opa(scrim_canvas, o, 0);
-    if (strip_canvas) lv_obj_set_style_opa(strip_canvas, o, 0);
     if (title_label)  lv_obj_set_style_opa(title_label,  o, 0);
     if (artist_label) lv_obj_set_style_opa(artist_label, o, 0);
 }
@@ -591,14 +527,11 @@ static void meta_opa_exec_cb(void *obj, int32_t opa)
  *
  * meta_layer clips its children, so the part pushed below the edge costs
  * nothing and every invalidation stays inside the reserved rows. */
-static void meta_reveal_exec_cb(void *obj, int32_t shown_h)
+static void meta_reveal_exec_cb(void *obj, int32_t reveal)
 {
     LV_UNUSED(obj);
-    if (shown_h < 0) shown_h = 0;
-    if (shown_h > META_SCRIM_H) shown_h = META_SCRIM_H;
-    const lv_coord_t off = (lv_coord_t)(META_SCRIM_H - shown_h);
-    if (scrim_canvas) lv_obj_set_style_translate_y(scrim_canvas, off, 0);
-    if (strip_canvas) lv_obj_set_style_translate_y(strip_canvas, off, 0);
+    scrim_reveal_now = reveal;
+    Vinyl_Record_SetScrim((int)reveal);
 }
 
 /* Rise the LABELS, never the layer.
@@ -620,52 +553,19 @@ static void meta_ty_exec_cb(void *obj, int32_t ty)
     if (artist_label) lv_obj_set_style_translate_y(artist_label, (lv_coord_t)ty, 0);
 }
 
-/* Repaint the artwork under the scrim so it keeps turning with the record.
- *
- * Runs only while the overlay is visible. 33 ms is deliberately slower than the
- * record's own ~45 FPS: this strip is behind a heavy dark gradient and mostly
- * text, so the eye cannot follow it closely, and every tick costs an LVGL
- * redraw of the strip. Fast enough that the art is not visibly frozen, slow
- * enough that it does not fight the render loop. */
-static void meta_strip_timer_cb(lv_timer_t *t)
-{
-    LV_UNUSED(t);
-    if (strip_buf == NULL || strip_canvas == NULL) return;
-    if (Vinyl_Record_GetStrip((uint16_t *)strip_buf, META_SCRIM_H)) {
-        /* Only the strip's own area. Invalidating meta_layer would mark the
-         * full 480x480 dirty and repaint rows the record no longer covers —
-         * which is exactly the black-box artifact this is meant to avoid.
-         * LVGL redraws the scrim and labels above it automatically, because
-         * they overlap the invalidated area. */
-        lv_obj_invalidate(strip_canvas);
-    }
-}
-
 static void meta_hidden_cb(lv_anim_t *a)
 {
     LV_UNUSED(a);
     lv_obj_add_flag(meta_layer, LV_OBJ_FLAG_HIDDEN);
-    if (strip_timer) {
-        lv_timer_del(strip_timer);
-        strip_timer = NULL;
-    }
-    /* Only now is the strip really free — releasing it when the fade STARTS
-     * would let the record paint over text that is still visible. */
-    Vinyl_Record_SetBottomReserve(0);
+    /* Belt and braces: the reveal animation should already have reached 0. */
+    scrim_reveal_now = 0;
+    Vinyl_Record_SetScrim(0);
 }
 
 static void meta_set_shown(bool shown)
 {
     if (shown) {
         lv_obj_clear_flag(meta_layer, LV_OBJ_FLAG_HIDDEN);
-        /* Claim the strip and paint the first frame of artwork into it BEFORE
-         * the fade starts, so the scrim never blends against an empty buffer
-         * even for one frame. */
-        Vinyl_Record_SetBottomReserve(META_RESERVE_ROWS);
-        meta_strip_timer_cb(NULL);
-        if (strip_timer == NULL) {
-            strip_timer = lv_timer_create(meta_strip_timer_cb, 33, NULL);
-        }
     }
     /* Kill any anims in flight first — a reveal landing mid-hide otherwise
      * starts from a half-faded value and the motion stutters. */
@@ -712,14 +612,11 @@ static void meta_set_shown(bool shown)
      * retracts as it leaves. Slightly slower than the fade on the way in so the
      * darkening trails the text rather than racing ahead of it — the band
      * should feel like it is following the words up. */
-    const lv_coord_t h_now = scrim_canvas
-        ? (lv_coord_t)(META_SCRIM_H - lv_obj_get_style_translate_y(scrim_canvas, 0))
-        : 0;
     lv_anim_t g;
     lv_anim_init(&g);
     lv_anim_set_var(&g, meta_layer);
     lv_anim_set_exec_cb(&g, meta_reveal_exec_cb);
-    lv_anim_set_values(&g, h_now, shown ? META_SCRIM_H : 0);
+    lv_anim_set_values(&g, scrim_reveal_now, shown ? 256 : 0);
     lv_anim_set_time(&g, shown ? 460 : VINYL_META_FADE_MS);
     lv_anim_set_path_cb(&g, shown ? lv_anim_path_ease_out : lv_anim_path_ease_in);
     lv_anim_start(&g);

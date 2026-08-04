@@ -80,29 +80,32 @@ bool Vinyl_Record_Init(void);
  * already carrying the vignette treatment. Copied immediately. */
 void Vinyl_Record_SetArt(const uint16_t *rgb565);
 
-/* Height of the text scrim, in panel rows from the bottom edge. LVGL draws the
- * scrim itself (a TRUE_COLOR_ALPHA canvas, exactly as in the approved design);
- * this constant only tells the record how many rows to stay off. */
+/* Text scrim: a dark ramp over the bottom of the disc, drawn BY THE RECORD.
+ *
+ * This has to live here, not in LVGL. Splitting the disc between two renderers
+ * — record above a reserved strip, LVGL below — put a hard horizontal seam
+ * across the artwork and left the strip's copy of the art a frame or more out
+ * of step with the rotation around it. Photographs of the panel showed exactly
+ * that: a rectangular slab of stale, misaligned artwork with a black bar along
+ * its top edge.
+ *
+ * The record owns every disc pixel again. The scrim is one extra per-pixel
+ * darkening in the same loop that already applies the vignette, so it costs
+ * almost nothing and can never disagree with the frame it is drawn on.
+ *
+ * VINYL_SCRIM_H is the ramp's full height in panel rows from the bottom edge;
+ * VINYL_SCRIM_MAX is how dark it gets there (0..255, not fully opaque so the
+ * record stays faintly visible through it). */
 #define VINYL_SCRIM_H     116
+#define VINYL_SCRIM_MAX   232
 
-/* Rows at the bottom of the panel the record must leave to LVGL, counted from
- * the bottom edge. Zero re-enables the full disc.
+/* How much of the ramp is showing, 0..256.
  *
- * The scrim is a per-pixel-alpha canvas, so it can only composite against
- * whatever LVGL has in its own draw buffer. While the overlay is up the record
- * must therefore stop short of those rows AND LVGL must be drawing the disc
- * there — see Vinyl_Record_GetStrip, which hands the rotated pixels back for
- * exactly that. Without both halves the alpha blends against an empty buffer
- * and the strip paints as a solid black box. */
-void Vinyl_Record_SetBottomReserve(int rows);
-
-/* Copy `rows` rows of the current rotated disc, ending at the panel's bottom
- * edge, into `dst` (VINYL_RECORD_D pixels per row, RGB565).
- *
- * This is what lets LVGL's scrim blend against real artwork: the record renders
- * the strip on request, LVGL paints it into its canvas, and the alpha gradient
- * then has something underneath it. Returns false if the record is not ready. */
-bool Vinyl_Record_GetStrip(uint16_t *dst, int rows);
+ * 0 is no scrim at all and costs nothing per frame. Driving this from the
+ * metadata fade makes the shadow grow up from the panel edge with the text and
+ * retract with it. Safe to call from the LVGL thread — the render task reads it
+ * once per frame and a frame's lag is invisible. */
+void Vinyl_Record_SetScrim(int reveal_0_256);
 
 /* Composite the record at `angle_deg` and push it to the panel. Call from the
  * render loop; cost is independent of the angle value. */

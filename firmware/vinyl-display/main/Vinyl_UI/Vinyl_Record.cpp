@@ -83,12 +83,15 @@ uint16_t *pending_art = nullptr;      /* freshly baked, waiting to mix in */
 bool      xfade_active = false;
 int64_t   xfade_start_us = 0;
 
-/* Rows at the bottom of the panel the record must leave to LVGL while the
- * metadata overlay is up — see Vinyl_Record_SetBottomReserve. Written from the
- * LVGL thread, read from the render task; a plain int is fine, since a torn
- * read cannot happen on a 32-bit aligned word and a frame either way is
- * invisible. */
-volatile int bottom_reserve = 0;
+/* How much of the text scrim is revealed, 0..256. Written from the LVGL thread,
+ * read from the render task; a plain int is fine, since a torn read cannot
+ * happen on a 32-bit aligned word and a frame either way is invisible. */
+volatile int scrim_reveal = 0;
+
+/* Per-row keep factor for the scrim, indexed from the panel's BOTTOM edge up.
+ * Built once at init from the same smootherstep+gamma curve the design was
+ * approved with. */
+uint16_t scrim_keep[VINYL_SCRIM_H];
 
 /* ── Vignette ───────────────────────────────────────────────────────────────
  *
@@ -158,6 +161,28 @@ const uint8_t bayer8[8][8] = {
     { 15, 47,  7, 39, 13, 45,  5, 37 },
     { 63, 31, 55, 23, 61, 29, 53, 21 },
 };
+
+/* Fills scrim_keep. Below the vignette constants because it shares VIG_ONE. */
+void build_scrim()
+{
+    for (int i = 0; i < VINYL_SCRIM_H; i++) {
+        /* i counts up from the bottom edge, so t = 1 at the TOP of the strip
+         * where the scrim must vanish into the artwork. */
+        const float t = (float)i / (float)(VINYL_SCRIM_H - 1);
+        const float s = t * t * t * (t * (t * 6.0f - 15.0f) + 10.0f);
+
+        /* Gamma 1.7 keeps the near-invisible zone short — rows sitting a hair
+         * above zero are what turn into a visible grey line across the disc.
+         * Same curve as the approved design. */
+        float darken = powf(1.0f - s, 1.7f) * (VINYL_SCRIM_MAX / 255.0f);
+        if (darken < 0.0f) darken = 0.0f;
+        if (darken > 1.0f) darken = 1.0f;
+
+        int k = (int)((1.0f - darken) * (float)VIG_ONE + 0.5f);
+        if (k < 0) k = 0; else if (k > (int)VIG_ONE) k = (int)VIG_ONE;
+        scrim_keep[i] = (uint16_t)k;
+    }
+}
 
 void build_vignette()
 {
@@ -351,6 +376,7 @@ extern "C" bool Vinyl_Record_Init(void)
     src_sprite->fillScreen(TFT_BLACK);
 
     build_spans();
+    build_scrim();
     build_vignette();
     if (vig_keep == nullptr) {
         ESP_LOGE(REC_TAG, "vignette LUT alloc failed (%d B)", VIG_LEN);
@@ -604,11 +630,10 @@ extern "C" void Vinyl_Record_Draw(float angle_deg)
     const int   c    = VINYL_RECORD_D / 2;
     const int32_t spindle_r2 = SPINDLE_R * SPINDLE_R;
 
-    /* While the metadata overlay is up, LVGL owns the bottom strip: it draws
-     * the disc there itself (via Vinyl_Record_GetStrip) and blends the alpha
-     * scrim over it. Stopping short is what keeps the two off each other's
-     * pixels. */
-    const int y_limit = VINYL_RECORD_D - bottom_reserve;
+    /* The record draws every disc pixel, always. Reserving rows for LVGL split
+     * the artwork between two renderers and put a visible seam across the disc
+     * with stale, misaligned art below it. */
+    const int y_limit = VINYL_RECORD_D;
 
     for (int by = 0; by < y_limit; by += VINYL_BAND_H) {
         const int band_h = (by + VINYL_BAND_H <= y_limit)
@@ -668,6 +693,46 @@ extern "C" void Vinyl_Record_Draw(float angle_deg)
             for (int x = sa; x <= sb; x++) dst[x] = 0;
         }
 
+        /* Text scrim: darken the bottom rows so the track name has something to
+         * sit on. Fixed to the panel while the artwork turns underneath it, so
+         * unlike the vignette it cannot be baked into the source and runs here
+         * per frame — but only over the revealed part of the strip, and only
+         * while the overlay is up.
+         *
+         * `reveal` slides the ramp's top edge: at 256 the whole gradient shows,
+         * at 0 none of it does. That is what makes the shadow grow up from the
+         * panel edge with the text and retract with it. */
+        const int reveal = scrim_reveal;
+        if (reveal > 0) {
+            const int shown = (VINYL_SCRIM_H * reveal) >> 8;
+            for (int y = first; y <= last; y++) {
+                const int from_bottom = VINYL_RECORD_D - 1 - y;
+                if (from_bottom >= shown) continue;
+
+                /* Sample the curve at the row's position within the FULL ramp,
+                 * so the gradient keeps its shape as it grows rather than being
+                 * squashed into whatever height is currently showing. */
+                const uint32_t k = scrim_keep[from_bottom];
+                if (k >= VIG_ONE) continue;
+
+                const int x0 = row_x0[y], x1 = row_x1[y];
+                uint16_t *dst = band + (size_t)(y - by) * VINYL_RECORD_D;
+                const uint8_t *bayer_row = bayer8[y & 7];
+
+                for (int x = x0; x <= x1; x++) {
+                    const uint16_t p = dst[x];
+                    const uint32_t th = bayer_row[x & 7];
+                    uint32_t r = (((p >> 11) & 0x1F) * k + (th << 6)) >> 12;
+                    uint32_t g = (((p >>  5) & 0x3F) * k + (th << 6)) >> 12;
+                    uint32_t b = (( p        & 0x1F) * k + (th << 6)) >> 12;
+                    if (r > 31) r = 31;
+                    if (g > 63) g = 63;
+                    if (b > 31) b = 31;
+                    dst[x] = (uint16_t)((r << 11) | (g << 5) | b);
+                }
+            }
+        }
+
 
         const int64_t t1 = esp_timer_get_time();
 
@@ -715,54 +780,9 @@ extern "C" bool Vinyl_Record_HasArt(void)
     return has_art;
 }
 
-extern "C" void Vinyl_Record_SetBottomReserve(int rows)
+extern "C" void Vinyl_Record_SetScrim(int reveal_0_256)
 {
-    if (rows < 0) rows = 0;
-    if (rows > VINYL_RECORD_D) rows = VINYL_RECORD_D;
-    bottom_reserve = rows;
-}
-
-extern "C" bool Vinyl_Record_GetStrip(uint16_t *dst, int rows)
-{
-    if (!ready || dst == nullptr || rows <= 0) return false;
-    if (rows > VINYL_RECORD_D) rows = VINYL_RECORD_D;
-
-    /* Same inverse rotation the render loop uses, but writing into the
-     * caller's buffer instead of the band. Called from the LVGL thread once
-     * per frame while the overlay is up — a strip is ~56k pixels, far cheaper
-     * than the full disc, and it is the only way LVGL's alpha scrim can have
-     * real artwork to blend against. */
-    const float rad = current_angle * 3.14159265358979f / 180.0f;
-    const float scale = (float)VINYL_RECORD_SRC_D / (float)VINYL_RECORD_D;
-    const int32_t cos_fp = (int32_t)(cosf(rad) * scale * 65536.0f);
-    const int32_t sin_fp = (int32_t)(sinf(rad) * scale * 65536.0f);
-    const int32_t half_src = (VINYL_RECORD_SRC_D << 16) / 2;
-    const int c = VINYL_RECORD_D / 2;
-    const uint16_t *src = (const uint16_t *)src_sprite->getBuffer();
-
-    const int y_start = VINYL_RECORD_D - rows;
-
-    for (int y = y_start; y < VINYL_RECORD_D; y++) {
-        uint16_t *out = dst + (size_t)(y - y_start) * VINYL_RECORD_D;
-        const int x0 = row_x0[y], x1 = row_x1[y];
-
-        /* Outside the disc stays black — the panel is round, so these corners
-         * are never visible anyway. */
-        for (int x = 0; x < VINYL_RECORD_D; x++) out[x] = 0;
-        if (x1 < x0) continue;
-
-        const int dy = y - c;
-        int dx = x0 - c;
-        int32_t sx = half_src + dx * cos_fp + dy * sin_fp;
-        int32_t sy = half_src - dx * sin_fp + dy * cos_fp;
-
-        for (int x = x0; x <= x1; x++, sx += cos_fp, sy -= sin_fp) {
-            const uint32_t ux = (uint32_t)sx >> 16;
-            const uint32_t uy = (uint32_t)sy >> 16;
-            if (ux >= (uint32_t)VINYL_RECORD_SRC_D ||
-                uy >= (uint32_t)VINYL_RECORD_SRC_D) continue;
-            out[x] = src[uy * VINYL_RECORD_SRC_D + ux];
-        }
-    }
-    return true;
+    if (reveal_0_256 < 0) reveal_0_256 = 0;
+    if (reveal_0_256 > 256) reveal_0_256 = 256;
+    scrim_reveal = reveal_0_256;
 }
