@@ -416,6 +416,9 @@ static void build_meta(void)
     lv_obj_set_size(meta_layer, VINYL_DISC_D, VINYL_DISC_D);
     lv_obj_center(meta_layer);
     lv_obj_clear_flag(meta_layer, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
+    /* Explicitly transparent so the layer contributes nothing of its own — the
+     * screen's chroma key shows through and the flush skips it. */
+    lv_obj_set_style_bg_opa(meta_layer, LV_OPA_TRANSP, 0);
     /* Children are clipped to this layer by default (no OVERFLOW_VISIBLE),
      * which is what lets the reveal slide the scrim down past the panel edge
      * without the overhang drawing anywhere. */
@@ -677,9 +680,25 @@ void Vinyl_UI_Init(void)
 {
     scr = lv_scr_act();
     lv_obj_clean(scr);
-    lv_obj_set_style_bg_color(scr, COL_BG, 0);
-    lv_obj_set_style_bg_opa(scr, LV_OPA_COVER, 0);
     lv_obj_clear_flag(scr, LV_OBJ_FLAG_SCROLLABLE);
+
+    /* The screen paints NOTHING. This is the fix behind every "black box"
+     * symptom in this UI.
+     *
+     * The screen was LV_OPA_COVER black, so any redraw LVGL performed over the
+     * disc area — a label repaint, an animation step, an invalidation of any
+     * kind — filled that region with opaque black before drawing the widget.
+     * The record had already put artwork there, straight to the panel, and
+     * LVGL knew nothing about it. That is what produced the boxes sweeping
+     * down the panel, the rectangular slab across the disc, and the black bar
+     * behind the text: one cause, three symptoms, none of them the scrim.
+     *
+     * The screen is filled with the chroma key instead. LVGL still paints a
+     * background — it has to, the buffer would otherwise hold stale pixels —
+     * but the flush recognises the key and skips those runs, so the record's
+     * artwork survives underneath and only real widgets reach the panel. */
+    lv_obj_set_style_bg_color(scr, lv_color_hex(0xF81F), 0);
+    lv_obj_set_style_bg_opa(scr, LV_OPA_COVER, 0);
 
     build_disc();
     build_ring();

@@ -25,12 +25,39 @@ void example_lvgl_flush_cb(lv_disp_drv_t *drv, const lv_area_t *area, lv_color_t
     xSemaphoreGive(sem_gui_ready);
     xSemaphoreTake(sem_vsync_end, portMAX_DELAY);
 #endif
-    /* Serialised against the record render task on core 1: both copy into the
-     * same framebuffer, and interleaved writes tear. Waiting is correct here —
-     * unlike the render task, LVGL must not drop a flush or the widget is left
-     * permanently stale. */
+    /* Push only the pixels LVGL actually painted.
+     *
+     * LVGL always hands back a full rectangle, including every pixel it left
+     * untouched — and with a transparent screen those are whatever the draw
+     * buffer happened to hold. Pushing the whole rectangle therefore stamps
+     * either opaque black (screen COVER) or stale garbage (screen TRANSP) over
+     * the record's artwork. That single behaviour produced every "black box"
+     * symptom this UI has had.
+     *
+     * COL_KEY marks "not drawn": the screen and the metadata layer are filled
+     * with it instead of black, and any run of it is skipped here so the
+     * record's pixels survive underneath. Widgets themselves are opaque and
+     * push normally.
+     *
+     * Serialised against the record render task on core 1: both copy into the
+     * same framebuffer, and interleaved writes tear. */
     if (Vinyl_Panel_Lock(portMAX_DELAY)) {
-        esp_lcd_panel_draw_bitmap(panel_handle, offsetx1, offsety1, offsetx2 + 1, offsety2 + 1, color_map);
+        const int w = offsetx2 - offsetx1 + 1;
+        for (int y = offsety1; y <= offsety2; y++) {
+            lv_color_t *row = color_map + (size_t)(y - offsety1) * w;
+            int x = 0;
+            while (x < w) {
+                /* Skip a run of untouched pixels. */
+                while (x < w && row[x].full == VINYL_CHROMA_KEY) x++;
+                if (x >= w) break;
+                const int start = x;
+                while (x < w && row[x].full != VINYL_CHROMA_KEY) x++;
+                esp_lcd_panel_draw_bitmap(panel_handle,
+                                          offsetx1 + start, y,
+                                          offsetx1 + x, y + 1,
+                                          row + start);
+            }
+        }
         Vinyl_Panel_Unlock();
     }
     lv_disp_flush_ready(drv);

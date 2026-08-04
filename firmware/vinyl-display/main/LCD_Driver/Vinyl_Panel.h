@@ -22,6 +22,18 @@ extern "C" {
  * seam that no amount of rotation tuning would fix.
  *
  * Held only for the duration of the copy, never across a rotation or a bake. */
+/* RGB565 value meaning "LVGL did not draw here".
+ *
+ * The record writes the disc straight to the panel and LVGL knows nothing
+ * about it, so LVGL must not push pixels it never painted — doing so stamped
+ * black (or stale buffer contents) over the artwork, which is where every
+ * "black box" artifact in this UI came from.
+ *
+ * Magenta: it is not in the palette this UI uses anywhere, and if a run of it
+ * ever does reach the panel the mistake is unmistakable rather than subtle.
+ * The screen and the metadata layer are filled with it; the flush skips it. */
+#define VINYL_CHROMA_KEY  0xF81F
+
 void Vinyl_Panel_LockInit(void);
 
 /* Returns false if the lock could not be taken within `ticks` — the caller
