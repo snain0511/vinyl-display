@@ -9,11 +9,6 @@ idf_component_register(
                               "QMI8658/QMI8658.c"
                               "SD_Card/SD_MMC.c"
                               "Vinyl_UI/Vinyl_UI.c"
-                              # Vinyl_Frames.c — the pre-rendered rotation cache,
-                              # superseded by the LovyanGFX record (continuous
-                              # angle, no per-step storage). Left on disk, out of
-                              # the build, until the new path is signed off on
-                              # hardware; delete both files then.
                               "Vinyl_UI/Vinyl_Record.cpp"
                               "Touch_Driver/GT911.c"
                               "Net/Vinyl_Net.c"

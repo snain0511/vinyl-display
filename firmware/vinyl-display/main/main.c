@@ -189,14 +189,24 @@ static void Vinyl_Render_Task(void *arg)
         const uint32_t this_frame_us = (uint32_t)(esp_timer_get_time() - now_us);
         if (this_frame_us > worst_us) worst_us = this_frame_us;
 
-        if (now_us - report_us >= 5000000) {       /* every 5 s */
+        /* Report every 30 s, and only if the rate has actually dropped.
+         *
+         * The console is the debugging channel for the WebSocket and the touch
+         * driver too, and a healthy render loop has nothing to say. The
+         * threshold is what makes this useful: every performance problem in
+         * this project was found by the WORST frame, not the average — stage
+         * times stayed flat at ~22 ms while single frames hit 160 ms. If that
+         * ever comes back, this prints; otherwise it stays quiet. */
+        if (now_us - report_us >= 30000000) {
             const float fps = frames * 1000000.0f / (float)(now_us - report_us);
-            extern uint32_t vinyl_rec_us_clear, vinyl_rec_us_rot, vinyl_rec_us_push;
-            ESP_LOGI(MAIN_TAG,
-                     "record: %.1f FPS, %u us/frame (vignette %u, rotate %u, push %u) worst %u",
-                     fps, (unsigned)(draw_us_total / (frames ? frames : 1)),
-                     (unsigned)vinyl_rec_us_clear, (unsigned)vinyl_rec_us_rot,
-                     (unsigned)vinyl_rec_us_push, (unsigned)worst_us);
+            if (fps < 35.0f || worst_us > 40000) {
+                extern uint32_t vinyl_rec_us_clear, vinyl_rec_us_rot, vinyl_rec_us_push;
+                ESP_LOGW(MAIN_TAG,
+                         "record slow: %.1f FPS, %u us/frame (vignette %u, rotate %u, push %u) worst %u",
+                         fps, (unsigned)(draw_us_total / (frames ? frames : 1)),
+                         (unsigned)vinyl_rec_us_clear, (unsigned)vinyl_rec_us_rot,
+                         (unsigned)vinyl_rec_us_push, (unsigned)worst_us);
+            }
             frames = 0;
             draw_us_total = 0;
             worst_us = 0;

@@ -37,28 +37,11 @@
  * reads as frantic — this is deliberately not literal. */
 #define VINYL_SPIN_DEG_PER_S    14
 
-/* Pre-rotated frame cache in INTERNAL SRAM (the M2 approach, handoff §4.5).
- *
- * Rotating a 480x480 canvas per frame is PSRAM-bandwidth bound: the CPU stalls
- * waiting on the external RAM chip, so the frame rate collapses and the spin
- * arrives in visible jumps no matter how the sampling is tuned. Espressif and
- * the LVGL forum both point the same way — the fix is to keep the hot pixels
- * out of PSRAM entirely.
- *
- * So the art is rendered once per track into N evenly-spaced rotations held in
- * internal SRAM, and playback just points the image at the next buffer: a
- * pointer swap, zero resampling, zero PSRAM traffic. The frames are small and
- * the image widget scales them up to the disc; on a spinning record the
- * upscale is invisible, whereas the stutter was not.
- *
- * Budget: 16 frames * 100x100 * 2 B = 320 KB, against ~166 KB free DIRAM at
- * last measurement — so the cache is allocated best-effort and the code falls
- * back to live rotation if it does not fit. Kept deliberately small for that
- * reason; quality here is bounded by SRAM, not by taste. */
-#define VINYL_SPIN_FRAMES       16
-#define VINYL_CACHE_D           100
-#define VINYL_CACHE_PX          ((size_t)VINYL_CACHE_D * VINYL_CACHE_D)
-#define VINYL_CACHE_BYTES       (VINYL_CACHE_PX * sizeof(lv_color_t))
+/* The pre-rotated frame cache (VINYL_SPIN_FRAMES / VINYL_CACHE_*) is gone.
+ * It worked — smooth, but quantised to whatever fit in RAM, and 1-degree
+ * rotation needs 360 frames which does not fit by an order of magnitude.
+ * Vinyl_Record.cpp rotates at an arbitrary float angle instead, with no
+ * per-step storage at all. See docs/handoff.md §8b. */
 
 /* Baked-in disc treatment: a radial vignette composited into the art bitmap
  * once per track change, so spinning costs no more than plain art. Grooves
