@@ -16,6 +16,11 @@ sdkconfig.defaults.local
 pc-helper/**/bin/
 pc-helper/**/obj/
 
+# Self-contained single-file publish output — an ~89 MB exe with the .NET
+# runtime bundled in, so it runs on a machine with no SDK installed. Rebuild
+# with the dotnet publish line in docs/handoff.md §8c.
+pc-helper/dist/
+
 # Throwaway diagnostic project
 pc-helper/probe/
 
