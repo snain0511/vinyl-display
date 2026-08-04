@@ -127,22 +127,37 @@ constexpr int VIG_LEN =
 uint16_t *vig_keep = nullptr;
 constexpr uint32_t VIG_ONE = 4096;
 
-/* Where the falloff starts, as a fraction of the disc radius, and how dark the
- * rim gets. Tuned to leave the album art untouched across the middle and put
- * the whole ramp in the outer third — a vignette that starts too early reads
- * as a grey wash over the artwork rather than as a lit object. */
-constexpr float VIG_START_FRAC = 0.58f;
-constexpr float VIG_RIM_KEEP   = 0.04f;   /* 4% brightness at the very rim */
-
-/* The curve is shaped in PERCEPTUAL space, not linear light.
+/* The approved curve, taken verbatim from the signed-off mockup.
  *
- * A smootherstep applied straight to the linear keep factor spends most of its
- * travel in the top half of the range, where the eye is least sensitive, and
- * then falls off a cliff near the rim. Human brightness response is roughly a
- * 2.2 gamma, so easing the curve in that space and converting back puts the
- * perceived midpoint of the fade where the geometric midpoint is — the ramp
- * reads as even instead of bunched at the dark end. */
-constexpr float VIG_GAMMA = 2.2f;
+ * Expressed the way the mockup expresses it — as a DARKENING amount v out of
+ * 255, subtracted from full brightness — rather than as a keep fraction, so
+ * the two can be compared line by line:
+ *
+ *     v = 46                              for d <= 150
+ *     t = min(1, (d - 150) / 90)
+ *     s = t*t*(3 - 2*t)                   smoothstep
+ *     v = 46 + s * (235 - 46)             for d > 150
+ *     keep = 1 - v/255
+ *
+ * Three things here differ from what the firmware had drifted to, and each
+ * one is visible:
+ *
+ *   - The centre is NOT untouched. v = 46 means the flat middle sits at 82%
+ *     brightness. The firmware had it at 100%, which made the disc read flat
+ *     and lit rather than like a physical object.
+ *   - The flat zone ends at r = 150, not 0.58 * 240 = 139.
+ *   - It is smoothSTEP (3t^2 - 2t^3), not smootherstep, and there is no gamma
+ *     shaping. The perceptual-space easing was my addition and it moved the
+ *     whole falloff inward.
+ *
+ * The rim lands at v = 235, i.e. 8% keep — not the 4% the firmware had. */
+constexpr float VIG_FLAT_R    = 150.0f;   /* dead flat inside this radius */
+constexpr float VIG_RAMP_LEN  =  90.0f;   /* 150 -> 240, the panel edge */
+constexpr float VIG_V_CENTRE  =  46.0f;   /* darkening at the centre, /255 */
+constexpr float VIG_V_RIM     = 235.0f;   /* darkening at the rim,    /255 */
+
+/* No gamma shaping. Easing in perceptual space was my own addition and it
+ * moved the whole falloff inward from where the mockup puts it. */
 
 /* 8x8 Bayer, scaled to the fractional bits the blend carries.
  *
@@ -165,20 +180,44 @@ const uint8_t bayer8[8][8] = {
 /* Fills scrim_keep. Below the vignette constants because it shares VIG_ONE. */
 void build_scrim()
 {
+    /* The signed-off mockup's gradient, verbatim:
+     *
+     *   linear-gradient(to top,
+     *     rgba(0,0,0,1)   0%,
+     *     rgba(0,0,0,.78) 18%,
+     *     rgba(0,0,0,.44) 45%,
+     *     rgba(0,0,0,.16) 72%,
+     *     rgba(0,0,0,0)   100%)
+     *
+     * Five explicit stops with linear interpolation between them — NOT a
+     * smootherstep, and no gamma shaping. Those were my substitutions and they
+     * are what made the shadow sit wrong: the hand-tuned stops fall away much
+     * faster near the bottom and hold a long, very faint tail toward the top,
+     * which is what makes it read as a shadow rather than a band.
+     *
+     * `alpha` here is the CSS alpha of the black overlay, so the keep factor
+     * is (1 - alpha). i counts up from the panel's bottom edge, matching
+     * "to top". */
+    static const float stop_pos[5]   = { 0.00f, 0.18f, 0.45f, 0.72f, 1.00f };
+    static const float stop_alpha[5] = { 1.00f, 0.78f, 0.44f, 0.16f, 0.00f };
+
     for (int i = 0; i < VINYL_SCRIM_H; i++) {
-        /* i counts up from the bottom edge, so t = 1 at the TOP of the strip
-         * where the scrim must vanish into the artwork. */
         const float t = (float)i / (float)(VINYL_SCRIM_H - 1);
-        const float s = t * t * t * (t * (t * 6.0f - 15.0f) + 10.0f);
 
-        /* Gamma 1.7 keeps the near-invisible zone short — rows sitting a hair
-         * above zero are what turn into a visible grey line across the disc.
-         * Same curve as the approved design. */
-        float darken = powf(1.0f - s, 1.7f) * (VINYL_SCRIM_MAX / 255.0f);
-        if (darken < 0.0f) darken = 0.0f;
-        if (darken > 1.0f) darken = 1.0f;
+        /* Find the segment t falls in and lerp within it. */
+        float alpha = 0.0f;
+        for (int s = 0; s < 4; s++) {
+            if (t <= stop_pos[s + 1] || s == 3) {
+                const float span = stop_pos[s + 1] - stop_pos[s];
+                const float u = span > 0.0f ? (t - stop_pos[s]) / span : 0.0f;
+                alpha = stop_alpha[s] + u * (stop_alpha[s + 1] - stop_alpha[s]);
+                break;
+            }
+        }
+        if (alpha < 0.0f) alpha = 0.0f;
+        if (alpha > 1.0f) alpha = 1.0f;
 
-        int k = (int)((1.0f - darken) * (float)VIG_ONE + 0.5f);
+        int k = (int)((1.0f - alpha) * (float)VIG_ONE + 0.5f);
         if (k < 0) k = 0; else if (k > (int)VIG_ONE) k = (int)VIG_ONE;
         scrim_keep[i] = (uint16_t)k;
     }
@@ -191,28 +230,21 @@ void build_vignette()
                                             MALLOC_CAP_INTERNAL);
     if (vig_keep == nullptr) return;
 
-    const float r_max  = (float)(VINYL_RECORD_D / 2);
-    const float r_stop = r_max * VIG_START_FRAC;
-
     for (int i = 0; i < VIG_LEN; i++) {
         /* Index is r2>>shift, so recover r once here rather than per pixel. */
         const float r = sqrtf((float)(i << VIG_R2_SHIFT));
-        float keep = 1.0f;
-        if (r > r_stop) {
-            float t = (r - r_stop) / (r_max - r_stop);
+        /* The mockup's curve, verbatim — see the constants above. Darkening is
+         * carried as v/255 exactly as the mockup writes it, so this reads the
+         * same as the reference implementation. */
+        float v = VIG_V_CENTRE;
+        if (r > VIG_FLAT_R) {
+            float t = (r - VIG_FLAT_R) / VIG_RAMP_LEN;
             if (t > 1.0f) t = 1.0f;
-            /* Smootherstep: zero first AND second derivative at both ends, so
-             * neither the onset nor the rim landing shows a crease. */
-            const float s = t * t * t * (t * (t * 6.0f - 15.0f) + 10.0f);
-
-            /* Interpolate in perceptual space, then convert back to linear.
-             * Easing the linear factor directly bunches the whole visible part
-             * of the fade into the last few percent of the radius. */
-            const float lum_hi = 1.0f;
-            const float lum_lo = powf(VIG_RIM_KEEP, 1.0f / VIG_GAMMA);
-            const float lum    = lum_hi - s * (lum_hi - lum_lo);
-            keep = powf(lum, VIG_GAMMA);
+            const float s = t * t * (3.0f - 2.0f * t);   /* smoothstep */
+            v = VIG_V_CENTRE + s * (VIG_V_RIM - VIG_V_CENTRE);
         }
+        if (v > 255.0f) v = 255.0f;
+        const float keep = 1.0f - v / 255.0f;
         int k = (int)(keep * (float)VIG_ONE + 0.5f);
         if (k < 0) k = 0; else if (k > (int)VIG_ONE) k = (int)VIG_ONE;
         vig_keep[i] = (uint16_t)k;
@@ -704,15 +736,18 @@ extern "C" void Vinyl_Record_Draw(float angle_deg)
          * panel edge with the text and retract with it. */
         const int reveal = scrim_reveal;
         if (reveal > 0) {
-            const int shown = (VINYL_SCRIM_H * reveal) >> 8;
             for (int y = first; y <= last; y++) {
                 const int from_bottom = VINYL_RECORD_D - 1 - y;
-                if (from_bottom >= shown) continue;
+                if (from_bottom >= VINYL_SCRIM_H) continue;
 
-                /* Sample the curve at the row's position within the FULL ramp,
-                 * so the gradient keeps its shape as it grows rather than being
-                 * squashed into whatever height is currently showing. */
-                const uint32_t k_row = scrim_keep[from_bottom];
+                /* The whole strip is always its full height; `reveal` is an
+                 * OPACITY, not an extent. The mockup fades `.meta` in as one
+                 * block — the scrim never grows or slides, it just appears with
+                 * the text. Scale the row's darkening toward "no darkening" by
+                 * the current opacity. */
+                const uint32_t base = scrim_keep[from_bottom];
+                const uint32_t k_row =
+                    VIG_ONE - (((VIG_ONE - base) * (uint32_t)reveal) >> 8);
                 if (k_row >= VIG_ONE) continue;
 
                 const int x0 = row_x0[y], x1 = row_x1[y];
@@ -829,9 +864,25 @@ extern "C" void Vinyl_Record_DumpFrame(void)
            (double)current_angle, scrim_reveal, shown);
     /* Print the scrim curve itself so its effect can be read directly rather
      * than inferred from artwork that has its own bright and dark regions. */
-    printf("scrim keep (bottom->up, %% of original brightness): ");
-    for (int i = 0; i < VINYL_SCRIM_H; i += 12) {
-        printf("%lu ", (unsigned long)(scrim_keep[i] * 100 / VIG_ONE));
+    /* Scrim: print at the mockup's own stop positions so the two can be
+     * compared directly. Expected alpha 1.00 .78 .44 .16 0 -> keep 0 22 56 84 100. */
+    printf("scrim keep %% at 0/18/45/72/100%%: ");
+    {
+        const int at[5] = { 0, 34, 85, 136, VINYL_SCRIM_H - 1 };
+        for (int j = 0; j < 5; j++)
+            printf("%lu ", (unsigned long)(scrim_keep[at[j]] * 100 / VIG_ONE));
+    }
+    printf("\n");
+    /* Vignette: keep %% at r = 0, 150 (flat edge), 195 (mid ramp), 240 (rim).
+     * Expected 82 82 ~47 8. */
+    printf("vig keep %% at r=0/150/195/240: ");
+    {
+        const int rr[4] = { 0, 150, 195, 239 };
+        for (int j = 0; j < 4; j++) {
+            int idx = (rr[j] * rr[j]) >> VIG_R2_SHIFT;
+            if (idx >= VIG_LEN) idx = VIG_LEN - 1;
+            printf("%lu ", (unsigned long)(vig_keep[idx] * 100 / VIG_ONE));
+        }
     }
     printf("\n");
 

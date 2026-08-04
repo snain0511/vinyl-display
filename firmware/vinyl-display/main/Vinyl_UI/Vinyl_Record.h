@@ -96,8 +96,10 @@ void Vinyl_Record_SetArt(const uint16_t *rgb565);
  * VINYL_SCRIM_H is the ramp's full height in panel rows from the bottom edge;
  * VINYL_SCRIM_MAX is how dark it gets there (0..255, not fully opaque so the
  * record stays faintly visible through it). */
-#define VINYL_SCRIM_H     116
-#define VINYL_SCRIM_MAX   232
+/* 190 px, matching the signed-off mockup's `.meta .scrim { height: 190px }`.
+ * The firmware had drifted to 116, which is why the shadow read as a band
+ * under the text rather than a soft rise from the panel edge. */
+#define VINYL_SCRIM_H     190
 
 /* How much of the ramp is showing, 0..256.
  *

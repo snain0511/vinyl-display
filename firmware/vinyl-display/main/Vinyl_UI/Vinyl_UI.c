@@ -62,9 +62,6 @@ static int         bake_y;
 
 /* The rotated artwork beneath that gradient, refreshed from the record while
  * the overlay is up so the scrim's alpha has something real to blend against. */
-/* How far the record's scrim is currently revealed, 0..256. Mirrored here so an
- * interrupted fade can continue from where it is instead of snapping. */
-static int32_t scrim_reveal_now;
 
 /* The Bayer matrix lives in Vinyl_Record.cpp now, with the two gradients that
  * use it — the vignette and the text scrim are both composited by the record. */
@@ -80,7 +77,6 @@ static lv_point_t press_point;
  **********************/
 static void meta_hide_timer_cb(lv_timer_t *t);
 static void meta_opa_exec_cb(void *obj, int32_t opa);
-static void meta_reveal_exec_cb(void *obj, int32_t shown_h);
 static void screen_event_cb(lv_event_t *e);
 static void build_disc(void);
 static void build_ring(void);
@@ -492,7 +488,6 @@ static void build_meta(void)
      * cutting it in at full height. Opacity is set on the children, matching
      * how the fade animates them. */
     meta_opa_exec_cb(NULL, LV_OPA_TRANSP);
-    meta_reveal_exec_cb(NULL, 0);
     lv_obj_add_flag(meta_layer, LV_OBJ_FLAG_HIDDEN);
 }
 
@@ -507,12 +502,23 @@ static void build_meta(void)
  *
  * The scrim keeps its own object pointer so it can fade with the rest — its
  * per-pixel alpha is multiplied by this. */
+/* One opacity for the whole block — scrim and text together.
+ *
+ * This is what the signed-off mockup does: `.meta` carries opacity 0 -> 1 and
+ * translateY(18px) -> 0 over 380 ms, and the scrim is a child of it at a fixed
+ * 190 px. The scrim does not grow, slide, or animate independently; it simply
+ * fades in with the words sitting on it.
+ *
+ * The record draws the scrim, so its opacity is driven through
+ * Vinyl_Record_SetScrim on the same 0..255 ramp as the labels. */
 static void meta_opa_exec_cb(void *obj, int32_t opa)
 {
     LV_UNUSED(obj);
     const lv_opa_t o = (lv_opa_t)opa;
     if (title_label)  lv_obj_set_style_opa(title_label,  o, 0);
     if (artist_label) lv_obj_set_style_opa(artist_label, o, 0);
+    /* 0..255 -> 0..256, so full opacity is the complete ramp. */
+    Vinyl_Record_SetScrim(opa >= LV_OPA_COVER ? 256 : (int)opa);
 }
 
 /* Grow the scrim upward from the bottom edge.
@@ -530,12 +536,6 @@ static void meta_opa_exec_cb(void *obj, int32_t opa)
  *
  * meta_layer clips its children, so the part pushed below the edge costs
  * nothing and every invalidation stays inside the reserved rows. */
-static void meta_reveal_exec_cb(void *obj, int32_t reveal)
-{
-    LV_UNUSED(obj);
-    scrim_reveal_now = reveal;
-    Vinyl_Record_SetScrim((int)reveal);
-}
 
 /* Rise the LABELS, never the layer.
  *
@@ -560,8 +560,7 @@ static void meta_hidden_cb(lv_anim_t *a)
 {
     LV_UNUSED(a);
     lv_obj_add_flag(meta_layer, LV_OBJ_FLAG_HIDDEN);
-    /* Belt and braces: the reveal animation should already have reached 0. */
-    scrim_reveal_now = 0;
+    /* Belt and braces: the fade should already have driven this to 0. */
     Vinyl_Record_SetScrim(0);
 }
 
@@ -574,7 +573,6 @@ static void meta_set_shown(bool shown)
      * starts from a half-faded value and the motion stutters. */
     lv_anim_del(meta_layer, meta_opa_exec_cb);
     lv_anim_del(meta_layer, meta_ty_exec_cb);
-    lv_anim_del(meta_layer, meta_reveal_exec_cb);
 
     /* A bare opacity ramp reads as cheap however it is eased. The refinement
      * is fade + rise: the block drifts up ~18 px while fading in and settles,
@@ -611,18 +609,10 @@ static void meta_set_shown(bool shown)
     lv_anim_set_path_cb(&m, shown ? lv_anim_path_ease_out : lv_anim_path_ease_in);
     lv_anim_start(&m);
 
-    /* The shadow extends up from the bottom edge as the text arrives, and
-     * retracts as it leaves. Slightly slower than the fade on the way in so the
-     * darkening trails the text rather than racing ahead of it — the band
-     * should feel like it is following the words up. */
-    lv_anim_t g;
-    lv_anim_init(&g);
-    lv_anim_set_var(&g, meta_layer);
-    lv_anim_set_exec_cb(&g, meta_reveal_exec_cb);
-    lv_anim_set_values(&g, scrim_reveal_now, shown ? 256 : 0);
-    lv_anim_set_time(&g, shown ? 460 : VINYL_META_FADE_MS);
-    lv_anim_set_path_cb(&g, shown ? lv_anim_path_ease_out : lv_anim_path_ease_in);
-    lv_anim_start(&g);
+    /* No third animation. The scrim rides the opacity ramp above, exactly as
+     * the mockup has it — one block, fading and rising together. Sliding the
+     * shadow's edge separately was my own addition and is not the approved
+     * behaviour. */
 }
 
 static void meta_hide_timer_cb(lv_timer_t *t)
