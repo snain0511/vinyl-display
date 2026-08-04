@@ -43,7 +43,12 @@ internal static class Program
 
     private static async Task<int> Main(string[] args)
     {
-        var host = args.FirstOrDefault(a => !a.StartsWith('-')) ?? "192.168.1.130";
+        // vinyl.local, not a hardcoded address. The display's DHCP lease does
+        // move -- it has been .130, .124 and .106 across sessions -- and every
+        // move used to mean editing this line. The firmware advertises the
+        // name over mDNS (see Vinyl_Net_Init); Windows 10+ resolves .local
+        // natively. An explicit IP still works as the first argument.
+        var host = args.FirstOrDefault(a => !a.StartsWith('-')) ?? "vinyl.local";
         var uri = new Uri($"ws://{host}/ws");
 
         Console.WriteLine($"Vinyl helper -> {uri}");

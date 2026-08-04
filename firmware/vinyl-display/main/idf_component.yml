@@ -8,3 +8,7 @@ dependencies:
   # Used for the spinning record; LVGL stays for the widget layer it is good at
   # (text, progress arc, gesture events).
   m5stack/m5gfx: "^0.2.9"
+
+  # mDNS so the display answers to vinyl.local. The DHCP address moves between
+  # sessions, and the helper's hardcoded default had to be edited each time.
+  espressif/mdns: "^1.2"

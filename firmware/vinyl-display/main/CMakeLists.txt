@@ -60,4 +60,5 @@ idf_component_register(
                                  spi_flash
                                  lvgl__lvgl
                                  m5stack__m5gfx
+                                 espressif__mdns
                         )

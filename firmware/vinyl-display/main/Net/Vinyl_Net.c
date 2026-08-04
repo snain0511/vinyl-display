@@ -10,6 +10,10 @@
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "nvs_flash.h"
+#include "mdns.h"
+
+/* Hostname the display answers to: vinyl.local */
+#define VINYL_MDNS_HOST "vinyl"
 #include "cJSON.h"
 #include "lvgl.h"
 
@@ -294,6 +298,23 @@ void Vinyl_Net_Init(void)
     ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
     ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &sta));
     ESP_ERROR_CHECK(esp_wifi_start());
+
+    /* Advertise as vinyl.local so the helper does not need the IP.
+     *
+     * The address is DHCP-assigned and does move — it has been .130, .124 and
+     * .106 across sessions, and every move meant editing the helper's
+     * hardcoded default. Non-fatal by design: if mDNS fails the display still
+     * works, the helper just needs the address passed explicitly. */
+    esp_err_t merr = mdns_init();
+    if (merr == ESP_OK) {
+        mdns_hostname_set(VINYL_MDNS_HOST);
+        mdns_instance_name_set("Vinyl Music Display");
+        mdns_service_add(NULL, "_http", "_tcp", 80, NULL, 0);
+        ESP_LOGI(NET_TAG, "mDNS up: %s.local", VINYL_MDNS_HOST);
+    } else {
+        ESP_LOGW(NET_TAG, "mDNS init failed (%s) — helper needs the IP",
+                 esp_err_to_name(merr));
+    }
 
     httpd_config_t hcfg = HTTPD_DEFAULT_CONFIG();
     hcfg.lru_purge_enable = true;
