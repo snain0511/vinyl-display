@@ -254,11 +254,16 @@ extern "C" bool Vinyl_Record_Init(void)
      * and boot-looped the board — at 53 KB left it failed with "Expected to
      * init 10 rx buffer, actual is 8", and at 19 KB it aborted outright.
      *
-     * 160 KB measured as what the remaining init actually consumes, with
-     * headroom. WiFi is the entire data path, so it wins every time: the
+     * 112 KB: WiFi's own init measured ~100 KB, and LVGL's draw buffers no
+     * longer come out of internal RAM at all (they were moved to PSRAM
+     * precisely so the source sprite could have this space — see
+     * LVGL_Driver.c). WiFi is the entire data path, so it wins every time: the
      * source sprite goes to PSRAM unless taking it internal still leaves this
-     * much behind. */
-    const size_t INTERNAL_RESERVE = 160 * 1024;
+     * much behind.
+     *
+     * Getting the source OUT of PSRAM is the whole point. Sharing that bus
+     * with a track change's art bake stretched single frames to ~160 ms. */
+    const size_t INTERNAL_RESERVE = 120 * 1024;
 
     /* Compare against TOTAL free internal, not the largest block: the largest
      * block is what the source needs to fit in, but what WiFi needs afterwards
@@ -525,7 +530,12 @@ extern "C" void Vinyl_Record_Draw(float angle_deg)
          * DMA for this band overlaps the CPU rotating the next one.
          *
          * Serialised against LVGL's flush — both write the same single
-         * framebuffer from different cores, and interleaved writes tear. */
+         * framebuffer from different cores, and interleaved writes tear.
+         *
+         * The lock is taken per band, not per frame, deliberately: holding it
+         * across the whole disc would block LVGL's flush for ~20 ms and make
+         * the metadata fades stutter. Thirty short holds cost less than one
+         * long one costs the UI. */
         if (Vinyl_Panel_Lock(pdMS_TO_TICKS(100))) {
             esp_lcd_panel_draw_bitmap(panel_handle,
                                       off, off + first,

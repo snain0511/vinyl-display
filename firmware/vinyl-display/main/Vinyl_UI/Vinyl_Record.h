@@ -19,20 +19,25 @@ extern "C" {
 
 /* Art source diameter. Rotation upscales this to the 480 px disc.
  *
- * Measured on hardware, this is a straight sharpness-vs-framerate trade, and
- * the cost is dominated by how much of the source the rotation has to pull
- * through the PSRAM cache each frame:
+ * Sized to fit in INTERNAL SRAM, which matters more than raw resolution. With
+ * the source in PSRAM the rotation shares that bus with the art bake at every
+ * track change, and single frames stretched to ~160 ms against a 20 ms budget
+ * — task priority cannot fix bus contention, only moving off the bus can.
  *
- *   240 px (115 KB)  ~24 FPS, visibly soft on the panel
- *   360 px (259 KB)  the balance struck here
+ * The internal budget is hard: ~225 KB free at record init, of which WiFi's
+ * esp_wifi_init needs ~110 KB (it aborts outright below that, measured twice)
+ * and the band buffer takes 15 KB. That leaves ~74 KB, which is 192 px square
+ * at RGB565.
+ *
+ * Measured alternatives, all with the source in PSRAM:
+ *   256 px (131 KB)  ~22-47 FPS, wild swings on every bake
+ *   360 px (259 KB)  ~19-26 FPS
  *   480 px (450 KB)  ~14.6 FPS steady, sharpest
  *
- * 480 was tried and rejected: 14.6 FPS is not enough for the spin to read as
- * smooth, and smoothness was the whole point of this rework. 360 keeps 1.5x
- * the detail of the original 240 px source while staying well clear of that
- * floor. The treated art is box-filtered down to this size in Vinyl_UI.c —
- * critically, AFTER the vignette bake, so the treatment survives. */
-#define VINYL_RECORD_SRC_D  256
+ * 192 px is softer than 256 at rest, but it is the only size that renders at a
+ * steady rate, and a spinning disc hides softness far better than it hides
+ * stutter. The treated art is box-filtered down to this size in Vinyl_UI.c. */
+#define VINYL_RECORD_SRC_D  192
 
 /* Rows per render band. The disc is composited and pushed a band at a time so
  * the destination lives in internal SRAM instead of PSRAM — see the comment on

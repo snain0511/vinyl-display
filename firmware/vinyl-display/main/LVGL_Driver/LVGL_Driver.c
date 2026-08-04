@@ -92,20 +92,31 @@ void LVGL_Init(void)
      * The original code allocated H_RES * V_RES *bytes* but declared that many
      * *pixels* to lv_disp_draw_buf_init, a 2x under-allocation at RGB565 that
      * let LVGL write past the end of both buffers. */
-    ESP_LOGI(LVGL_TAG, "Allocate LVGL draw buffers from internal SRAM");
+    /* PSRAM, deliberately — the opposite of the usual advice, and correct here.
+     *
+     * Internal SRAM is the contended resource on this board, and the record's
+     * source sprite needs 131 KB of it: with the source in PSRAM, a track
+     * change's art bake and the record's per-frame source reads fight for the
+     * same bus, which measured as single frames stretching to ~160 ms against
+     * a 20 ms budget. Task priority cannot fix that — it is bus contention,
+     * not scheduling.
+     *
+     * LVGL gives the memory up more cheaply than the record does. It no longer
+     * draws the disc at all: only the 6 px progress ring and the metadata
+     * strip, both thin, both redrawn rarely. Its blends going to PSRAM costs
+     * far less than the record's rotation stalling on every frame. */
+    ESP_LOGI(LVGL_TAG, "Allocate LVGL draw buffers from PSRAM");
     const size_t draw_buf_px = EXAMPLE_LCD_H_RES * EXAMPLE_LCD_V_RES / 32;
     const size_t draw_buf_bytes = draw_buf_px * sizeof(lv_color_t);
 
-    buf1 = heap_caps_malloc(draw_buf_bytes, MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA);
-    buf2 = heap_caps_malloc(draw_buf_bytes, MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA);
+    buf1 = heap_caps_malloc(draw_buf_bytes, MALLOC_CAP_SPIRAM);
+    buf2 = heap_caps_malloc(draw_buf_bytes, MALLOC_CAP_SPIRAM);
     if (buf1 == NULL || buf2 == NULL) {
-        /* Not enough internal RAM — fall back to PSRAM rather than aborting.
-         * Slower, but it boots and the log says why. */
-        ESP_LOGW(LVGL_TAG, "internal SRAM draw buffers unavailable, using PSRAM");
+        ESP_LOGW(LVGL_TAG, "PSRAM draw buffers unavailable, using internal SRAM");
         free(buf1);
         free(buf2);
-        buf1 = heap_caps_malloc(draw_buf_bytes, MALLOC_CAP_SPIRAM);
-        buf2 = heap_caps_malloc(draw_buf_bytes, MALLOC_CAP_SPIRAM);
+        buf1 = heap_caps_malloc(draw_buf_bytes, MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA);
+        buf2 = heap_caps_malloc(draw_buf_bytes, MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA);
     }
     assert(buf1);
     assert(buf2);

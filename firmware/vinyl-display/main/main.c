@@ -124,8 +124,18 @@ static void Vinyl_SelfTest(lv_timer_t *t)
 
     Vinyl_UI_SetTrack(&track);
 
-    /* Sweep the ring across the track, then move to the next one. */
-    pos += 4000;
+    /* Sweep the ring across the track, then move to the next one.
+     *
+     * 1000 ms per 250 ms tick, not 4000. At the old rate a fake "track" lasted
+     * ~13 s, so the synthetic-cover path below (460 KB PSRAM alloc, 230k pixel
+     * fill, a 460 KB copy into the UI, crossfade and bake) ran continuously on
+     * core 0 and saturated the PSRAM bus the record renders from. That showed
+     * up as worst-case frames of ~120 ms against a 22 ms budget and dragged
+     * the average from 46 FPS to 26.
+     *
+     * A real track runs minutes, so the steady state this measures now is the
+     * one the product actually has. */
+    pos += 1000;
     if (pos >= DURATION_MS) {
         pos = 0;
         i = (i + 1) % 3;
@@ -154,7 +164,7 @@ static void Vinyl_Render_Task(void *arg)
      * attempt was judged by eye — log the real rate so "still jagged" can be
      * separated from "drawing at 12 FPS". */
     int64_t report_us = last_us;
-    uint32_t frames = 0, draw_us_total = 0;
+    uint32_t frames = 0, draw_us_total = 0, worst_us = 0;
 
     while (1) {
         const int64_t now_us = esp_timer_get_time();
@@ -173,16 +183,23 @@ static void Vinyl_Render_Task(void *arg)
         draw_us_total += (uint32_t)(esp_timer_get_time() - t0);
         frames++;
 
+        /* Worst single frame in the window, and how much of it was the sleep.
+         * Averages hid the problem: stage times stayed flat at ~22 ms while
+         * the frame rate halved, so the loss was never inside the stages. */
+        const uint32_t this_frame_us = (uint32_t)(esp_timer_get_time() - now_us);
+        if (this_frame_us > worst_us) worst_us = this_frame_us;
+
         if (now_us - report_us >= 5000000) {       /* every 5 s */
             const float fps = frames * 1000000.0f / (float)(now_us - report_us);
             extern uint32_t vinyl_rec_us_clear, vinyl_rec_us_rot, vinyl_rec_us_push;
             ESP_LOGI(MAIN_TAG,
-                     "record: %.1f FPS, %u us/frame (vignette %u, rotate %u, push %u)",
+                     "record: %.1f FPS, %u us/frame (vignette %u, rotate %u, push %u) worst %u",
                      fps, (unsigned)(draw_us_total / (frames ? frames : 1)),
                      (unsigned)vinyl_rec_us_clear, (unsigned)vinyl_rec_us_rot,
-                     (unsigned)vinyl_rec_us_push);
+                     (unsigned)vinyl_rec_us_push, (unsigned)worst_us);
             frames = 0;
             draw_us_total = 0;
+            worst_us = 0;
             report_us = now_us;
         }
 
@@ -235,16 +252,23 @@ void app_main(void)
     Vinyl_Net_Init();
 
     /* Core 1, away from LVGL and the RGB panel's bounce-buffer ISR on core 0.
-     * Priority 2: below the driver poll, above the idle loop — this task must
-     * yield to anything time-critical, since a late frame is invisible but a
-     * starved WebSocket is not. */
+     *
+     * Priority 5, above app_main's LVGL loop (priority 1) and the driver poll
+     * (3). It was 2, below both, and the symptom was unmissable once the worst
+     * frame was logged rather than the average: a track change's art bake runs
+     * as an lv_timer on core 0 and would hold the PSRAM bus long enough to
+     * stretch single frames to ~160 ms against a 20 ms budget.
+     *
+     * Raising it is safe because this task sleeps for the rest of every frame
+     * — it takes what it needs and yields, so nothing below it is starved.
+     * WiFi's own tasks sit at 23 and are untouched by this. */
     if (record_ok) {
         xTaskCreatePinnedToCore(
             Vinyl_Render_Task,
             "vinyl_render",
             4096,
             NULL,
-            2,
+            5,
             NULL,
             1);
     }

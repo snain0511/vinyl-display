@@ -27,12 +27,8 @@ static const char *VINYL_TAG = "Vinyl";
  * Tuned against hardware: the first pass on the panel had grooves at ~24% which
  * read as the dominant element rather than surface texture. On a real record
  * the grooves are barely visible except where light catches them. */
-#define VIGNETTE_FLOOR  0     /* centre untouched — on hardware, any floor dim
-                                 read as a grey wash over the art, not vinyl */
-#define VIGNETTE_MAX    252   /* effectively black AT the rim — 235 left an 8%
-                                 step where the disc met the bezel */
-#define VIGNETTE_START  160   /* dead flat inside this radius — the whole ramp
-                                 lives in the outer third of the disc */
+/* Vignette constants moved to Vinyl_Record.cpp (VIG_START_FRAC, VIG_RIM_KEEP)
+ * along with the code that applies them. */
 
 /**********************
  *  STATIC VARIABLES
@@ -98,7 +94,6 @@ static void screen_event_cb(lv_event_t *e);
 static void build_disc(void);
 static void build_ring(void);
 static void build_meta(void);
-static void build_darken_lut(void);
 static void bake_band(int y_start, int y_end);
 static void bake_start(void);
 static void art_fade_to(lv_opa_t target);
@@ -126,115 +121,51 @@ static void meta_set_shown(bool shown);
  * quantised the gradient into whole-pixel rings before dithering could help.
  * 16 bits because an 8-bit factor re-quantised the ramp to 256 levels before
  * the dither ran — the factor must be finer than anything the dither hides. */
-static uint16_t keep_lut[VINYL_CENTER * 4 + 8];
+/* The vignette curve and its LUT now live in Vinyl_Record.cpp, next to the
+ * pixels they act on. No grooves anywhere: every strength tried on hardware
+ * read as concentric ring artifacts over the art rather than as vinyl
+ * texture — the vignette and the spin carry the record identity on their own. */
 
-static void build_darken_lut(void)
-{
-    const int r_outer = VINYL_ART_D / 2;
-
-    /* Flat centre, smoothstep ramp to the rim. Two hardware lessons baked in:
-     * ramping across the whole radius turned RGB565's coarse quantisation into
-     * visible concentric rings near the centre (where the eye lingers), and a
-     * cubed ramp had an abrupt perceptual onset. Inside VIGNETTE_START the
-     * darkening is a single constant — zero steps, zero rings. Outside it,
-     * smoothstep (3t² − 2t³) eases in and out of the ramp so neither end has a
-     * visible seam. The remaining quantisation steps are hidden by ordered
-     * dithering in bake_band(). */
-    /* Full float at init — 968 entries, once. Smootherstep (6t^5-15t^4+10t^3)
-     * has zero first and second derivative at both ends, so neither the onset
-     * nor the rim landing has a perceptible knee. The result is stored as a
-     * 16-bit keep factor so the curve carries ~7 bits more precision than the
-     * panel — the bake's dither, not this table, decides the final bits. */
-    const int start4 = VIGNETTE_START * 4;
-    const int outer4 = r_outer * 4;
-    for (int d4 = 0; d4 <= outer4 + 4; d4++) {
-        float v = (float)VIGNETTE_FLOOR;
-        if (d4 > start4) {
-            float t = (float)(d4 - start4) / (float)(outer4 - start4);
-            if (t > 1.0f) t = 1.0f;
-            const float s = t * t * t * (t * (t * 6.0f - 15.0f) + 10.0f);
-            v = (float)VIGNETTE_FLOOR +
-                s * (float)(VIGNETTE_MAX - VIGNETTE_FLOOR);
-        }
-        if (v > 255.0f) v = 255.0f;
-        keep_lut[d4] = (uint16_t)((1.0f - v / 255.0f) * 65535.0f + 0.5f);
-    }
-
-    /* No grooves. Every strength tried on hardware read as concentric ring
-     * artifacts over the art rather than as vinyl texture — the vignette and
-     * the spin carry the record identity on their own. */
-}
-
-/* Bake one horizontal band of the treatment into the art buffer.
+/* Mask one horizontal band of the art buffer to the disc circle.
  *
- * Split into bands so a track change never blocks the LVGL thread: ~230k pixel
- * ops in one go is a visible stall right when the art swaps, which is exactly
- * when the UI should look smoothest. The caller walks the disc a band at a time
- * from an lv_timer, so rendering keeps running in between.
+ * This used to bake the vignette here too, per pixel, with an 8-iteration
+ * Newton sqrt for the radius. The vignette has moved into the record (see
+ * Vinyl_Record_SetArt): it is radially symmetric, so it does not rotate with
+ * the artwork, and applying it there keeps it exact at any source resolution.
+ * Baking it into this buffer also meant it had to survive the resample down to
+ * the record's source sprite, and it silently did not — the vignette vanished
+ * entirely once LVGL stopped drawing the disc.
  *
- * LVGL's canvas API has no blend-a-pixel call, so this writes the buffer
- * directly. */
+ * What is left is the round mask: blacking the corners so the square buffer
+ * reads as a disc. That needs r2 only, never r, so the sqrt is gone and each
+ * row is two span fills instead of 480 per-pixel tests.
+ *
+ * Still split into bands by the caller's lv_timer: the buffer is 460 KB in
+ * PSRAM, and doing it in one go at a track change is a visible stall exactly
+ * when the UI should look smoothest. */
 static void bake_band(int y_start, int y_end)
 {
     if (art_buf == NULL) return;
 
-    const int cx = VINYL_ART_D / 2;
-    const int cy = VINYL_ART_D / 2;
-    const int r_outer = VINYL_ART_D / 2;
-    const int r2_outer = r_outer * r_outer;
+    const int c = VINYL_ART_D / 2;
+    const int r2_outer = c * c;
 
     if (y_end > VINYL_ART_D) y_end = VINYL_ART_D;
 
-    /* Straightforward per-pixel pass. An earlier version tracked the radius
-     * incrementally and mirrored across the centre column to save work; it
-     * drifted and double-darkened the mirrored half, which showed on hardware as
-     * concentric banding and an inverted vignette. Correctness first — this is
-     * still only a few ms per band. */
     for (int y = y_start; y < y_end; y++) {
-        const int dy = y - cy;
+        const int dy = y - c;
         const int dy2 = dy * dy;
         lv_color_t *row = &art_buf[(size_t)y * VINYL_ART_D];
 
-        for (int x = 0; x < VINYL_ART_D; x++) {
-            const int dx = x - cx;
-            const int d2 = dx * dx + dy2;
+        /* Half-width of the disc on this row; everything outside is corner. */
+        int half = 0;
+        if (dy2 < r2_outer) half = (int)sqrtf((float)(r2_outer - dy2));
 
-            /* Outside the disc: hard black, so the square buffer reads round. */
-            if (d2 > r2_outer) {
-                row[x] = COL_BG;
-                continue;
-            }
+        const int lo = c - half;          /* first pixel inside the disc */
+        const int hi = c + half;          /* last pixel inside the disc */
 
-            /* Integer sqrt at quarter-pixel precision: sqrt(d2 * 16) gives the
-             * radius in 0.25 px units, matching the finer LUT. Newton, no float. */
-            int d4 = 0;
-            const int d2_16 = d2 * 16;
-            if (d2_16 > 0) {
-                d4 = r_outer * 4;
-                for (int k = 0; k < 8; k++) d4 = (d4 + d2_16 / d4) / 2;
-                while (d4 * d4 > d2_16) d4--;
-                while ((d4 + 1) * (d4 + 1) <= d2_16) d4++;
-            }
-
-            /* The vignette is NOT applied here any more.
-             *
-             * It is radially symmetric, so it must not rotate with the artwork
-             * — and baking it into the source meant it had to survive the
-             * resample down to the record's source sprite, which it did not:
-             * once LVGL stopped drawing the disc the vignette disappeared
-             * entirely. Vinyl_Record.cpp now applies it per pixel as the
-             * rotation writes each destination pixel, where it is exact at any
-             * source resolution and costs a table lookup.
-             *
-             * This pass is left as the round mask only (the `d2 > r2_outer`
-             * branch above), which the record's own bounds check duplicates but
-             * which keeps the LVGL canvas correct for anything that samples it.
-             *
-             * The dithering that used to live here has moved with the vignette;
-             * see the Bayer blend in Vinyl_Record.cpp. It is still needed —
-             * RGB565 ramps band into concentric rings without it. */
-            (void)d4;
-        }
+        for (int x = 0; x < lo && x < VINYL_ART_D; x++) row[x] = COL_BG;
+        for (int x = hi + 1; x < VINYL_ART_D; x++)      row[x] = COL_BG;
     }
 }
 
@@ -246,8 +177,13 @@ static void bake_band(int y_start, int y_end)
  * metadata fade needed and the animation visibly stuttered. Smaller slices with
  * a real gap leave the animator room. Total bake time is similar; it just no
  * longer monopolises the loop. */
-#define BAKE_BAND_H     16
-#define BAKE_PERIOD_MS  5
+/* 48 rows per slice: the mask is now two span fills per row rather than a
+ * per-pixel test with a Newton sqrt, so a slice is cheap and 10 of them finish
+ * the disc. The period stays well clear of the render task's 20 ms frame
+ * budget — the bake shares core 0 with LVGL, and both compete with the record
+ * for the PSRAM bus. */
+#define BAKE_BAND_H     48
+#define BAKE_PERIOD_MS  8
 
 static void bake_timer_cb(lv_timer_t *t)
 {
@@ -738,7 +674,6 @@ void Vinyl_UI_Init(void)
     lv_obj_set_style_bg_opa(scr, LV_OPA_COVER, 0);
     lv_obj_clear_flag(scr, LV_OBJ_FLAG_SCROLLABLE);
 
-    build_darken_lut();   /* before build_disc: the placeholder bake reads it */
     build_disc();
     build_ring();
     build_meta();
@@ -808,6 +743,17 @@ void Vinyl_UI_SetPosition(uint32_t position_ms, uint32_t duration_ms)
 
     /* 64-bit intermediate: position_ms * 1000 overflows uint32 past ~72 minutes. */
     const uint32_t permille = (uint32_t)(((uint64_t)position_ms * 1000) / duration_ms);
+
+    /* Only touch the widget when the drawn value actually changes.
+     *
+     * Position arrives several times a second (the helper heartbeats at 1 Hz,
+     * the self-test at 4 Hz), and lv_arc_set_value invalidates the full
+     * 480x480 arc bounding box every call. That forces LVGL into a redraw and
+     * a flush, which then contends with the record's own panel writes through
+     * the mutex — measured as frame times swinging from 21 ms to 43 ms while
+     * the render stages themselves stayed flat. At 1000 permille over a
+     * typical track a real change is a few times a second at most. */
+    if ((int32_t)permille == lv_arc_get_value(progress_ring)) return;
     lv_arc_set_value(progress_ring, (int16_t)permille);
 }
 
