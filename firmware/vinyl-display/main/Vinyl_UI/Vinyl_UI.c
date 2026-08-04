@@ -65,6 +65,7 @@ static uint8_t    *scrim_buf;
 static lv_color_t *strip_buf;
 static lv_obj_t   *strip_canvas;
 static lv_timer_t *strip_timer;
+static lv_obj_t   *scrim_canvas;   /* faded individually — see meta_opa_exec_cb */
 
 /* 8x8 Bayer threshold matrix, shared by every gradient in this file. LVGL's
  * RGB565 blend paths quantise both colour (5/6 bits) and mix amounts (5 bits);
@@ -90,6 +91,8 @@ static lv_point_t press_point;
  *  STATIC PROTOTYPES
  **********************/
 static void meta_hide_timer_cb(lv_timer_t *t);
+static void meta_opa_exec_cb(void *obj, int32_t opa);
+static void meta_reveal_exec_cb(void *obj, int32_t shown_h);
 static void screen_event_cb(lv_event_t *e);
 static void build_disc(void);
 static void build_ring(void);
@@ -425,6 +428,9 @@ static void build_meta(void)
     lv_obj_set_size(meta_layer, VINYL_DISC_D, VINYL_DISC_D);
     lv_obj_center(meta_layer);
     lv_obj_clear_flag(meta_layer, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
+    /* Children are clipped to this layer by default (no OVERFLOW_VISIBLE),
+     * which is what lets the reveal slide the scrim down past the panel edge
+     * without the overhang drawing anywhere. */
 
     /* The scrim from the approved mockup: black fading up from the bottom edge
      * to transparent, with the text sitting on it. LVGL 8.2 objects cannot
@@ -515,11 +521,11 @@ static void build_meta(void)
                 *p++ = (uint8_t)a;   /* per-pixel alpha */
             }
         }
-        lv_obj_t *scrim = lv_canvas_create(meta_layer);
-        lv_canvas_set_buffer(scrim, scrim_buf, scrim_w, scrim_h,
+        scrim_canvas = lv_canvas_create(meta_layer);
+        lv_canvas_set_buffer(scrim_canvas, scrim_buf, scrim_w, scrim_h,
                              LV_IMG_CF_TRUE_COLOR_ALPHA);
-        lv_obj_align(scrim, LV_ALIGN_BOTTOM_MID, 0, 0);
-        lv_obj_clear_flag(scrim, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_align(scrim_canvas, LV_ALIGN_BOTTOM_MID, 0, 0);
+        lv_obj_clear_flag(scrim_canvas, LV_OBJ_FLAG_CLICKABLE);
     }
 
     title_label = lv_label_create(meta_layer);
@@ -540,21 +546,78 @@ static void build_meta(void)
     lv_label_set_text(artist_label, "");
     lv_obj_align(artist_label, LV_ALIGN_TOP_MID, 0, 404);
 
-    /* Start hidden: the record is clean until something changes. */
-    lv_obj_set_style_opa(meta_layer, LV_OPA_TRANSP, 0);
+    /* Start hidden and collapsed: the record is clean until something changes,
+     * and the first reveal grows the shadow up from the bottom edge rather than
+     * cutting it in at full height. Opacity is set on the children, matching
+     * how the fade animates them. */
+    meta_opa_exec_cb(NULL, LV_OPA_TRANSP);
+    meta_reveal_exec_cb(NULL, 0);
     lv_obj_add_flag(meta_layer, LV_OBJ_FLAG_HIDDEN);
 }
 
 /* Wrappers with the exec-callback signature. Casting the 3-arg style setters
  * directly would be a mismatched function-pointer call. */
+/* Fade the CHILDREN, never the layer.
+ *
+ * Same reason as the rise: setting opa on a 480x480 parent makes LVGL
+ * composite the whole object every step, invalidating far beyond the strip and
+ * repainting rows the record no longer covers. Fading the three children
+ * individually keeps every redraw inside the reserved region.
+ *
+ * The scrim keeps its own object pointer so it can fade with the rest — its
+ * per-pixel alpha is multiplied by this. */
 static void meta_opa_exec_cb(void *obj, int32_t opa)
 {
-    lv_obj_set_style_opa((lv_obj_t *)obj, (lv_opa_t)opa, 0);
+    LV_UNUSED(obj);
+    const lv_opa_t o = (lv_opa_t)opa;
+    if (scrim_canvas) lv_obj_set_style_opa(scrim_canvas, o, 0);
+    if (strip_canvas) lv_obj_set_style_opa(strip_canvas, o, 0);
+    if (title_label)  lv_obj_set_style_opa(title_label,  o, 0);
+    if (artist_label) lv_obj_set_style_opa(artist_label, o, 0);
 }
 
+/* Grow the scrim upward from the bottom edge.
+ *
+ * The dark band is a reveal, not a static strip: as the text fades in the
+ * shadow extends up from the panel edge, reaches a little past where the title
+ * sits, and holds there until the fade-out pulls it back down.
+ *
+ * `shown_h` is how many rows of the gradient should be visible. The canvas is
+ * SLID DOWN by the remainder rather than resized: a canvas is an lv_img and
+ * draws from its top-left, so shrinking its height would clip the dark bottom
+ * of the buffer and keep the transparent top — the opposite of the wanted
+ * effect. Sliding it down past the panel edge hides the dark end and leaves
+ * the soft top edge sitting wherever the reveal has reached.
+ *
+ * meta_layer clips its children, so the part pushed below the edge costs
+ * nothing and every invalidation stays inside the reserved rows. */
+static void meta_reveal_exec_cb(void *obj, int32_t shown_h)
+{
+    LV_UNUSED(obj);
+    if (shown_h < 0) shown_h = 0;
+    if (shown_h > META_SCRIM_H) shown_h = META_SCRIM_H;
+    const lv_coord_t off = (lv_coord_t)(META_SCRIM_H - shown_h);
+    if (scrim_canvas) lv_obj_set_style_translate_y(scrim_canvas, off, 0);
+    if (strip_canvas) lv_obj_set_style_translate_y(strip_canvas, off, 0);
+}
+
+/* Rise the LABELS, never the layer.
+ *
+ * translate_y on meta_layer moved a 480x480 object, so LVGL invalidated a
+ * full-screen-wide band every animation step and repainted it with the layer's
+ * background. The record had stopped pushing the reserved rows by then, so
+ * those repaints appeared as black rectangles sweeping down the disc toward
+ * the text — the exact artifact this animation was supposed to be a subtle
+ * flourish for.
+ *
+ * Translating just the two labels confines the invalidation to the text lines
+ * themselves, which sit inside the reserved strip where LVGL is already the
+ * only writer. */
 static void meta_ty_exec_cb(void *obj, int32_t ty)
 {
-    lv_obj_set_style_translate_y((lv_obj_t *)obj, (lv_coord_t)ty, 0);
+    LV_UNUSED(obj);
+    if (title_label)  lv_obj_set_style_translate_y(title_label,  (lv_coord_t)ty, 0);
+    if (artist_label) lv_obj_set_style_translate_y(artist_label, (lv_coord_t)ty, 0);
 }
 
 /* Repaint the artwork under the scrim so it keeps turning with the record.
@@ -569,6 +632,11 @@ static void meta_strip_timer_cb(lv_timer_t *t)
     LV_UNUSED(t);
     if (strip_buf == NULL || strip_canvas == NULL) return;
     if (Vinyl_Record_GetStrip((uint16_t *)strip_buf, META_SCRIM_H)) {
+        /* Only the strip's own area. Invalidating meta_layer would mark the
+         * full 480x480 dirty and repaint rows the record no longer covers —
+         * which is exactly the black-box artifact this is meant to avoid.
+         * LVGL redraws the scrim and labels above it automatically, because
+         * they overlap the invalidated area. */
         lv_obj_invalidate(strip_canvas);
     }
 }
@@ -603,13 +671,18 @@ static void meta_set_shown(bool shown)
      * starts from a half-faded value and the motion stutters. */
     lv_anim_del(meta_layer, meta_opa_exec_cb);
     lv_anim_del(meta_layer, meta_ty_exec_cb);
+    lv_anim_del(meta_layer, meta_reveal_exec_cb);
 
     /* A bare opacity ramp reads as cheap however it is eased. The refinement
      * is fade + rise: the block drifts up ~18 px while fading in and settles,
      * then sinks away on the fade out. If the block is fully hidden, start the
      * rise from the bottom; mid-fade interrupts continue from where they are. */
-    lv_coord_t ty_now = lv_obj_get_style_translate_y(meta_layer, 0);
-    if (shown && lv_obj_get_style_opa(meta_layer, 0) == LV_OPA_TRANSP) {
+    /* Read the state off a child, since that is what the animations drive. */
+    lv_coord_t ty_now = title_label
+                      ? lv_obj_get_style_translate_y(title_label, 0) : 0;
+    const lv_opa_t opa_now = title_label
+                           ? lv_obj_get_style_opa(title_label, 0) : LV_OPA_TRANSP;
+    if (shown && opa_now == LV_OPA_TRANSP) {
         ty_now = META_RISE_PX;
     }
 
@@ -617,8 +690,7 @@ static void meta_set_shown(bool shown)
     lv_anim_init(&a);
     lv_anim_set_var(&a, meta_layer);
     lv_anim_set_exec_cb(&a, meta_opa_exec_cb);
-    lv_anim_set_values(&a, lv_obj_get_style_opa(meta_layer, 0),
-                       shown ? LV_OPA_COVER : LV_OPA_TRANSP);
+    lv_anim_set_values(&a, opa_now, shown ? LV_OPA_COVER : LV_OPA_TRANSP);
     lv_anim_set_time(&a, shown ? 380 : VINYL_META_FADE_MS);
     lv_anim_set_path_cb(&a, shown ? lv_anim_path_ease_out : lv_anim_path_ease_in);
     if (!shown) {
@@ -635,6 +707,22 @@ static void meta_set_shown(bool shown)
     lv_anim_set_time(&m, shown ? 380 : VINYL_META_FADE_MS);
     lv_anim_set_path_cb(&m, shown ? lv_anim_path_ease_out : lv_anim_path_ease_in);
     lv_anim_start(&m);
+
+    /* The shadow extends up from the bottom edge as the text arrives, and
+     * retracts as it leaves. Slightly slower than the fade on the way in so the
+     * darkening trails the text rather than racing ahead of it — the band
+     * should feel like it is following the words up. */
+    const lv_coord_t h_now = scrim_canvas
+        ? (lv_coord_t)(META_SCRIM_H - lv_obj_get_style_translate_y(scrim_canvas, 0))
+        : 0;
+    lv_anim_t g;
+    lv_anim_init(&g);
+    lv_anim_set_var(&g, meta_layer);
+    lv_anim_set_exec_cb(&g, meta_reveal_exec_cb);
+    lv_anim_set_values(&g, h_now, shown ? META_SCRIM_H : 0);
+    lv_anim_set_time(&g, shown ? 460 : VINYL_META_FADE_MS);
+    lv_anim_set_path_cb(&g, shown ? lv_anim_path_ease_out : lv_anim_path_ease_in);
+    lv_anim_start(&g);
 }
 
 static void meta_hide_timer_cb(lv_timer_t *t)
