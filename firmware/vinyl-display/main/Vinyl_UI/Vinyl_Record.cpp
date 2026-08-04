@@ -68,6 +68,21 @@ bool  ready = false;
 bool  has_art = false;
 float current_angle = 0.0f;
 
+/* Track-change crossfade.
+ *
+ * The treated art is baked into `pending` and then mixed into the live source
+ * over VINYL_ART_XFADE_MS. Two reasons it cannot just overwrite the source:
+ * the render task reads that buffer every frame from the other core, so a bulk
+ * write mid-frame tears the disc in half; and a hard cut between two covers on
+ * a spinning record reads as a glitch rather than a transition.
+ *
+ * The mix runs one band per frame from the render task itself, so it is
+ * naturally serialised with the reads and costs a few hundred microseconds on
+ * top of a frame that is already inside budget. */
+uint16_t *pending_art = nullptr;      /* freshly baked, waiting to mix in */
+bool      xfade_active = false;
+int64_t   xfade_start_us = 0;
+
 /* Rows at the bottom of the panel the record must not touch — see
  * Vinyl_Record_SetBottomReserve. Written from the LVGL thread, read from the
  * render task; a plain int is fine, since a torn read cannot happen on a
@@ -381,14 +396,31 @@ extern "C" void Vinyl_Record_SetArt(const uint16_t *rgb565)
      * invisible behind the art crossfade.
      *
      * Radii are expressed in SOURCE pixels, scaled from the disc's geometry,
-     * so this stays correct if the source resolution changes. */
-    uint16_t *dst = (uint16_t *)src_sprite->getBuffer();
-    if (dst == nullptr || vig_keep == nullptr) {
+     * so this stays correct if the source resolution changes.
+     *
+     * Baked into `pending_art`, NOT the live source: the render task is reading
+     * that buffer from the other core right now, and writing it here would tear
+     * the disc mid-frame. The render loop mixes it in over the next few frames. */
+    if (vig_keep == nullptr) {
         src_sprite->pushImage(0, 0, VINYL_RECORD_SRC_D, VINYL_RECORD_SRC_D,
                               rgb565);
         has_art = true;
         return;
     }
+
+    if (pending_art == nullptr) {
+        pending_art = (uint16_t *)heap_caps_malloc(
+            (size_t)VINYL_RECORD_SRC_D * VINYL_RECORD_SRC_D * 2,
+            MALLOC_CAP_SPIRAM);
+        if (pending_art == nullptr) {
+            /* No staging: fall back to a cut. Visibly worse, still correct. */
+            src_sprite->pushImage(0, 0, VINYL_RECORD_SRC_D, VINYL_RECORD_SRC_D,
+                                  rgb565);
+            has_art = true;
+            return;
+        }
+    }
+    uint16_t *dst = pending_art;
 
     const int    sc    = VINYL_RECORD_SRC_D / 2;
     /* disc r2 per source r2: (RECORD_D/SRC_D)^2, in 16.16 */
@@ -469,7 +501,58 @@ extern "C" void Vinyl_Record_SetArt(const uint16_t *rgb565)
             d[x] = (uint16_t)((r << 11) | (g << 5) | b);
         }
     }
-    has_art = true;
+
+    /* Hand it to the render loop. If the very first art is arriving there is
+     * nothing to fade from, so take it immediately — fading up from a black
+     * disc looks like a fault, not a transition. */
+    if (!has_art) {
+        memcpy(src_sprite->getBuffer(), pending_art,
+               (size_t)VINYL_RECORD_SRC_D * VINYL_RECORD_SRC_D * 2);
+        has_art = true;
+        return;
+    }
+    xfade_start_us = esp_timer_get_time();
+    xfade_active = true;
+}
+
+/* Advance the track-change crossfade by one frame.
+ *
+ * Called from the render loop, so it is naturally serialised with the reads of
+ * the source buffer — no lock needed, and no tearing, which a bulk overwrite
+ * from the LVGL thread would have caused every track change.
+ *
+ * Mixes the whole source each call: at 192 px that is 36k pixels of two loads,
+ * a lerp and a store, which measured well inside the frame budget. */
+static void xfade_step()
+{
+    if (!xfade_active || pending_art == nullptr) return;
+
+    const int64_t elapsed = esp_timer_get_time() - xfade_start_us;
+    int32_t t = (int32_t)((elapsed * 256) / (VINYL_ART_XFADE_MS * 1000));
+    if (t >= 256) t = 256;
+
+    uint16_t *src = (uint16_t *)src_sprite->getBuffer();
+    const uint16_t *nw = pending_art;
+    const size_t n = (size_t)VINYL_RECORD_SRC_D * VINYL_RECORD_SRC_D;
+
+    if (t >= 256) {
+        memcpy(src, nw, n * 2);
+        xfade_active = false;
+        return;
+    }
+
+    /* Per-channel lerp in 565. Smoothstep on t so the dissolve eases at both
+     * ends rather than starting and stopping abruptly. */
+    const int32_t ts = (t * t * (3 * 256 - 2 * t)) >> 16;   /* 0..256 */
+    const int32_t inv = 256 - ts;
+
+    for (size_t i = 0; i < n; i++) {
+        const uint16_t a = src[i], b = nw[i];
+        const uint32_t r = (((a >> 11) & 0x1F) * inv + ((b >> 11) & 0x1F) * ts) >> 8;
+        const uint32_t g = (((a >>  5) & 0x3F) * inv + ((b >>  5) & 0x3F) * ts) >> 8;
+        const uint32_t bl = ((a & 0x1F) * inv + (b & 0x1F) * ts) >> 8;
+        src[i] = (uint16_t)((r << 11) | (g << 5) | bl);
+    }
 }
 
 /* Stage timings, us, averaged by the caller's report. Kept so the cost of the
@@ -485,6 +568,11 @@ extern "C" void Vinyl_Record_Draw(float angle_deg)
 {
     if (!ready) return;
     current_angle = angle_deg;
+
+    /* Advance any track-change dissolve before drawing, so this frame shows the
+     * mixed result. Runs here rather than from the LVGL thread so it cannot
+     * race the reads below. */
+    xfade_step();
 
     const int off = (VINYL_DISPLAY_D - VINYL_RECORD_D) / 2;
     uint16_t *const band = (uint16_t *)band_sprite->getBuffer();

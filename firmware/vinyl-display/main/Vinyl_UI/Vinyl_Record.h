@@ -39,6 +39,12 @@ extern "C" {
  * stutter. The treated art is box-filtered down to this size in Vinyl_UI.c. */
 #define VINYL_RECORD_SRC_D  192
 
+/* Track-change dissolve, ms. The old cover mixes into the new one over this
+ * long, one step per rendered frame. Long enough to read as a transition,
+ * short enough that the new track's art is fully there before the metadata
+ * overlay has finished its 4 s dwell. */
+#define VINYL_ART_XFADE_MS  420
+
 /* Rows per render band. The disc is composited and pushed a band at a time so
  * the destination lives in internal SRAM instead of PSRAM — see the comment on
  * band_sprite in Vinyl_Record.cpp for the measurements behind this.

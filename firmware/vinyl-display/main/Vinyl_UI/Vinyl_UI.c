@@ -52,16 +52,10 @@ static vinyl_cmd_cb_t cmd_cb;
 static lv_color_t *art_buf;
 static bool        have_art;
 
-/* Incoming art parks here while the old art fades out — the swap happens only
- * once the canvas is invisible, so a track change is a true crossfade:
- * old art eases to black, new art dissolves in. */
-static lv_color_t *art_staging;
-static bool        staged_clear;   /* pending transition is to the placeholder */
 
-/* Incremental treatment bake: which row the band walker has reached. */
+/* Incremental round-mask pass: which row the band walker has reached. */
 static lv_timer_t *bake_timer;
 static int         bake_y;
-static bool        meta_reveal_deferred;
 
 /* Per-pixel-alpha gradient strip behind the track text (PSRAM, built once). */
 static uint8_t    *scrim_buf;
@@ -96,7 +90,6 @@ static void build_ring(void);
 static void build_meta(void);
 static void bake_band(int y_start, int y_end);
 static void bake_start(void);
-static void art_fade_to(lv_opa_t target);
 static void fill_placeholder(void);
 static void meta_set_shown(bool shown);
 
@@ -249,13 +242,6 @@ static void bake_timer_cb(lv_timer_t *t)
         }
         /* Fade the finished disc back up — the art swap is hidden behind this,
          * so a track change reads as a dissolve rather than a cut. */
-        art_fade_to(LV_OPA_COVER);
-        /* Any metadata reveal deferred at track change runs now, with the bake
-         * finished and the whole loop free for the animation. */
-        if (meta_reveal_deferred) {
-            meta_reveal_deferred = false;
-            Vinyl_UI_RevealMetadata();
-        }
     }
 }
 
@@ -273,61 +259,16 @@ static void bake_start(void)
     bake_timer = lv_timer_create(bake_timer_cb, BAKE_PERIOD_MS, NULL);
 }
 
-static void art_fade_exec_cb(void *obj, int32_t opa)
-{
-    lv_obj_set_style_opa((lv_obj_t *)obj, (lv_opa_t)opa, 0);
-}
-
-static void art_fade_to(lv_opa_t target)
-{
-    lv_anim_del(art_canvas, art_fade_exec_cb);
-    lv_anim_t a;
-    lv_anim_init(&a);
-    lv_anim_set_var(&a, art_canvas);
-    lv_anim_set_exec_cb(&a, art_fade_exec_cb);
-    lv_anim_set_values(&a, lv_obj_get_style_opa(art_canvas, 0), target);
-    lv_anim_set_time(&a, VINYL_ART_FADE_MS);
-    lv_anim_set_path_cb(&a, lv_anim_path_ease_out);
-    lv_anim_start(&a);
-}
-
-/* Fade-out has landed: the canvas is invisible, so swap the buffer and bake.
- * The bake's completion fades the finished disc back in. */
-static void art_staged_ready_cb(lv_anim_t *a)
-{
-    LV_UNUSED(a);
-    if (staged_clear) {
-        for (size_t i = 0; i < VINYL_ART_PX; i++) art_buf[i] = COL_VINYL;
-        have_art = false;
-    } else {
-        memcpy(art_buf, art_staging, VINYL_ART_BYTES);
-        have_art = true;
-    }
-    bake_start();
-}
-
-/* Begin a crossfade to whatever is staged. The old art eases down to black
- * first — an instant cut to transparent was the one hard edge left in the
- * track transition. If the canvas is already invisible, apply immediately. */
-static void art_begin_transition(void)
-{
-    lv_anim_del(art_canvas, art_fade_exec_cb);
-
-    if (lv_obj_get_style_opa(art_canvas, 0) == LV_OPA_TRANSP) {
-        art_staged_ready_cb(NULL);
-        return;
-    }
-
-    lv_anim_t a;
-    lv_anim_init(&a);
-    lv_anim_set_var(&a, art_canvas);
-    lv_anim_set_exec_cb(&a, art_fade_exec_cb);
-    lv_anim_set_values(&a, lv_obj_get_style_opa(art_canvas, 0), LV_OPA_TRANSP);
-    lv_anim_set_time(&a, 260);
-    lv_anim_set_path_cb(&a, lv_anim_path_ease_in);
-    lv_anim_set_ready_cb(&a, art_staged_ready_cb);
-    lv_anim_start(&a);
-}
+/* The art crossfade (art_fade_to / art_begin_transition / art_staged_ready_cb)
+ * and the art_staging buffer are gone.
+ *
+ * They animated art_canvas's opacity, and art_canvas has been LV_OBJ_FLAG_HIDDEN
+ * ever since the record took over drawing the disc — so the whole sequence
+ * cost LVGL an animation and a 460 KB copy per track change while changing
+ * nothing on screen, and gated the metadata reveal behind 260+320 ms of it.
+ *
+ * The disc's own crossfade now lives in Vinyl_Record_SetArt, which is the code
+ * that actually puts pixels on the panel. */
 
 static void fill_placeholder(void)
 {
@@ -368,12 +309,8 @@ static void build_disc(void)
     }
     ESP_LOGI(VINYL_TAG, "disc canvas: %u B in PSRAM", (unsigned)VINYL_ART_BYTES);
 
-    /* Staging for incoming art, so a track change can fade the old art out
-     * before the buffer swap instead of cutting. */
-    art_staging = heap_caps_malloc(VINYL_ART_BYTES, MALLOC_CAP_SPIRAM);
-    if (art_staging == NULL) {
-        ESP_LOGW(VINYL_TAG, "no PSRAM for staging — track changes will cut");
-    }
+    /* No staging buffer: the crossfade that needed it animated a hidden object.
+     * The record does the visible one now, and saves 460 KB of PSRAM. */
 
     art_canvas = lv_canvas_create(disc);
     lv_canvas_set_buffer(art_canvas, art_buf, VINYL_ART_D, VINYL_ART_D,
@@ -453,13 +390,31 @@ static void build_ring(void)
     lv_obj_set_style_arc_opa(progress_ring, RING_ACT_OPA, LV_PART_INDICATOR);
 }
 
+/* How far the text block rises as it appears. Enough to register as motion,
+ * small enough that the scrim's own travel stays below the panel edge. */
+#define META_RISE_PX    18
+
+/* Scrim height, and the layer that carries it plus the rise it travels
+ * through. One definition, so the layer, the label offsets and the record's
+ * reserve can never drift apart — they did, and text at the top of the strip
+ * fell outside the reserved rows. */
+#define META_SCRIM_H    116
+#define META_LAYER_H    (META_SCRIM_H + META_RISE_PX)
+
 static void build_meta(void)
 {
-    /* Overlay holding the scrim and both labels, faded as a unit. */
+    /* Overlay holding the scrim and both labels, faded as a unit.
+     *
+     * Sized to the strip, NOT the screen. Fading a parent means LVGL 8.2
+     * composites the whole object through an intermediate buffer every
+     * animation step; at 480x480 that is 230k pixels re-blended per frame
+     * against a draw buffer holding 1/32 of the screen, so each step became
+     * many passes. That, not the record, is what made the text look glitchy.
+     * At 134 rows it is a sixth of the work and fits the buffer far better. */
     meta_layer = lv_obj_create(scr);
     lv_obj_remove_style_all(meta_layer);
-    lv_obj_set_size(meta_layer, VINYL_DISC_D, VINYL_DISC_D);
-    lv_obj_center(meta_layer);
+    lv_obj_set_size(meta_layer, VINYL_DISC_D, META_LAYER_H);
+    lv_obj_align(meta_layer, LV_ALIGN_BOTTOM_MID, 0, 0);
     lv_obj_clear_flag(meta_layer, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
 
     /* The scrim from the approved mockup: black fading up from the bottom edge
@@ -476,7 +431,7 @@ static void build_meta(void)
      * the black rises from the bottom edge, reaches the text, and stops. The
      * taller strips all read as a faint grey box floating above the title. */
     const int scrim_w = VINYL_DISC_D;
-    const int scrim_h = 116;
+    const int scrim_h = META_SCRIM_H;
     scrim_buf = heap_caps_malloc((size_t)scrim_w * scrim_h * 3, MALLOC_CAP_SPIRAM);
     if (scrim_buf != NULL) {
         uint8_t *p = scrim_buf;
@@ -517,23 +472,35 @@ static void build_meta(void)
         lv_obj_clear_flag(scrim, LV_OBJ_FLAG_CLICKABLE);
     }
 
+    /* LV_LABEL_LONG_DOT, not SCROLL_CIRCULAR.
+     *
+     * The circular scroll ran a continuous animation on any text wider than
+     * 330 px — permanently, including while the overlay was hidden. Every step
+     * invalidated the label, so LVGL was repainting the bottom strip many times
+     * a second, and each repaint raced the record for those rows. That is what
+     * made the text look glitchy: not the fade, the scroll underneath it.
+     *
+     * The overlay is only up for 4 s at a time, which is not long enough to
+     * read a scrolling line anyway — an ellipsis says "there is more" without
+     * animating anything. */
     title_label = lv_label_create(meta_layer);
     lv_obj_set_width(title_label, 330);
-    lv_label_set_long_mode(title_label, LV_LABEL_LONG_SCROLL_CIRCULAR);
+    lv_label_set_long_mode(title_label, LV_LABEL_LONG_DOT);
     lv_obj_set_style_text_align(title_label, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_set_style_text_color(title_label, COL_TEXT, 0);
     lv_obj_set_style_text_font(title_label, &lv_font_montserrat_16, 0);
     lv_label_set_text(title_label, "Nothing playing");
-    lv_obj_align(title_label, LV_ALIGN_TOP_MID, 0, 372);
+    /* Relative to the strip now, not the screen: 372 - (480 - META_LAYER_H). */
+    lv_obj_align(title_label, LV_ALIGN_TOP_MID, 0, 372 - (VINYL_DISC_D - META_LAYER_H));
 
     artist_label = lv_label_create(meta_layer);
     lv_obj_set_width(artist_label, 330);
-    lv_label_set_long_mode(artist_label, LV_LABEL_LONG_SCROLL_CIRCULAR);
+    lv_label_set_long_mode(artist_label, LV_LABEL_LONG_DOT);
     lv_obj_set_style_text_align(artist_label, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_set_style_text_color(artist_label, COL_TEXT_MUTED, 0);
     lv_obj_set_style_text_font(artist_label, &lv_font_montserrat_14, 0);
     lv_label_set_text(artist_label, "");
-    lv_obj_align(artist_label, LV_ALIGN_TOP_MID, 0, 404);
+    lv_obj_align(artist_label, LV_ALIGN_TOP_MID, 0, 404 - (VINYL_DISC_D - META_LAYER_H));
 
     /* Start hidden: the record is clean until something changes. */
     lv_obj_set_style_opa(meta_layer, LV_OPA_TRANSP, 0);
@@ -552,13 +519,9 @@ static void meta_ty_exec_cb(void *obj, int32_t ty)
     lv_obj_set_style_translate_y((lv_obj_t *)obj, (lv_coord_t)ty, 0);
 }
 
-/* How far the text block rises as it appears. Enough to register as motion,
- * small enough that the scrim's own travel stays below the panel edge. */
-#define META_RISE_PX    18
-
-/* Panel rows the metadata block can cover: the scrim strip plus the rise it
- * travels through. The record stops short of these while the overlay is up. */
-#define META_RESERVE_ROWS   (116 + META_RISE_PX)
+/* Panel rows the metadata block can cover — exactly the layer's own height.
+ * The record stops short of these while the overlay is up. */
+#define META_RESERVE_ROWS   META_LAYER_H
 
 static void meta_hidden_cb(lv_anim_t *a)
 {
@@ -781,12 +744,14 @@ void Vinyl_UI_SetTrack(const vinyl_track_t *track)
     Vinyl_UI_SetPlaying(track->playing);
 
     /* A new title or artist is a track change: show the name, then clear.
-     * If art for the same change is still baking, defer the reveal until it
-     * lands — starting a fade while the bake owns the loop is what made the
-     * animation stutter. */
+     *
+     * Revealed immediately, not deferred behind the art bake. The deferral
+     * existed because the bake used to be an expensive per-pixel pass with a
+     * Newton sqrt that starved the animator; it is now two span fills per row,
+     * and waiting for it meant the track name appeared a beat after the track
+     * changed — the metadata is the one thing that should feel instant. */
     if (changed) {
-        if (bake_timer != NULL) meta_reveal_deferred = true;
-        else Vinyl_UI_RevealMetadata();
+        Vinyl_UI_RevealMetadata();
     }
 }
 
@@ -803,25 +768,21 @@ void Vinyl_UI_SetAlbumArt(const uint8_t *rgb565, size_t len)
     /* The PC sends exactly the canvas format (RGB565 LE, LV_COLOR_DEPTH 16), so
      * this is a straight copy — no per-pixel conversion, per decision #3.
      *
-     * Park it in staging and crossfade: the old art eases out, the swap and
-     * bake happen while the canvas is invisible, the new art dissolves in.
-     * The disc keeps spinning throughout. */
-    if (art_staging == NULL) {
-        /* No staging memory: fall back to the old cut-then-dissolve. */
-        lv_obj_set_style_opa(art_canvas, LV_OPA_TRANSP, 0);
-        memcpy(art_buf, rgb565, VINYL_ART_BYTES);
-        have_art = true;
-        bake_start();
-        return;
-    }
-    memcpy(art_staging, rgb565, VINYL_ART_BYTES);
-    staged_clear = false;
-    art_begin_transition();
+     * Straight into art_buf and straight into the bake. The staging buffer and
+     * its crossfade are gone: they animated art_canvas, which has been HIDDEN
+     * since the record took over drawing the disc, so the fades cost LVGL work
+     * every track change and changed nothing on screen — while delaying the
+     * metadata reveal behind 320 ms of fade plus the whole bake.
+     *
+     * The visible crossfade now belongs to the record (Vinyl_Record_SetArt),
+     * which is what actually draws the disc. */
+    memcpy(art_buf, rgb565, VINYL_ART_BYTES);
+    have_art = true;
+    bake_start();
 }
 
 void Vinyl_UI_ClearAlbumArt(void)
 {
     if (art_buf == NULL || !have_art) return;
-    staged_clear = true;
-    art_begin_transition();
+    fill_placeholder();          /* plain black record, then the round mask */
 }

@@ -24,7 +24,71 @@ internal static class Program
     private const int ArtSize = 480;
     private const int ArtBytes = ArtSize * ArtSize * 2;
 
+    // Shortest side of the last SMTC thumbnail, set by TryGetArtAsync.
+    // Decides whether the slow online lookup happens at all.
+    private static int LastThumbSide;
+
+    // At or above this, the SMTC thumbnail is good enough for the 480 px disc
+    // and the online lookup is skipped entirely.
+    //
+    // Measured on this machine: YouTube Music in a browser hands SMTC only
+    // 150x150 -- the page's own favicon-grade thumbnail, not the 544x544 art
+    // YT Music serves to its own UI -- so for YT Music the upgrade genuinely is
+    // needed and this threshold will not fire. Native apps that hand over 400+
+    // (some Spotify builds, foobar2000 with embedded art) skip the network and
+    // get instant, sharp art.
+    private const int GoodThumbSide = 400;
+
+    // Idle poll. SMTC events (see WireSessionEvents) wake the loop the instant
+    // anything actually changes, so this is only a safety net for the cases
+    // events do not cover -- notably browser sessions, which fire nothing while
+    // the position advances. It used to be the ONLY mechanism, which put up to
+    // 250 ms of dead time in front of every track change.
     private static readonly TimeSpan PollInterval = TimeSpan.FromMilliseconds(250);
+
+    // Signalled by the SMTC event handlers to cut the idle wait short.
+    private static readonly SemaphoreSlim Wake = new(0, 1);
+
+    // Serialises WebSocket sends. The full-resolution cover is fetched on a
+    // background task now, so two sends can otherwise overlap -- and
+    // ClientWebSocket does not allow that: interleaved frames corrupt the
+    // stream and the firmware sees a malformed message.
+    private static readonly SemaphoreSlim SendLock = new(1, 1);
+
+    private static void SignalWake()
+    {
+        // Release only if nobody has already queued a wake; the semaphore is
+        // capped at 1 and Release would throw past it.
+        if (Wake.CurrentCount == 0)
+        {
+            try { Wake.Release(); } catch (SemaphoreFullException) { }
+        }
+    }
+
+    /// <summary>
+    /// Subscribe to the events SMTC does raise, so a track change or a
+    /// play/pause reaches the display immediately instead of waiting out the
+    /// poll. Re-subscribed whenever the current session changes.
+    /// </summary>
+    private static void WireSessionEvents(
+        GlobalSystemMediaTransportControlsSession? session)
+    {
+        if (session is null) return;
+        session.MediaPropertiesChanged += (_, _) => SignalWake();
+        session.PlaybackInfoChanged += (_, _) => SignalWake();
+        session.TimelinePropertiesChanged += (_, _) => SignalWake();
+    }
+
+    /// <summary>
+    /// Wait for either an SMTC event or the idle poll, whichever comes first.
+    /// This is what turns a track change from "up to 250 ms late" into "as
+    /// soon as Windows knows".
+    /// </summary>
+    private static async Task WaitForChangeAsync(CancellationToken ct)
+    {
+        try { await Wake.WaitAsync(PollInterval, ct); }
+        catch (OperationCanceledException) { }
+    }
     private static readonly TimeSpan ReconnectDelay = TimeSpan.FromSeconds(3);
 
     /// 8x8 Bayer matrix, same one the firmware uses — see
@@ -105,6 +169,17 @@ internal static class Program
         await ws.ConnectAsync(uri, ct);
         Console.WriteLine("connected");
 
+        // The cover upgrade runs on a background task; this session must not
+        // dispose the socket out from under it. Tracked so the `finally` below
+        // can wait for it to settle.
+        Task coverTask = Task.CompletedTask;
+
+        // Subscribe to SMTC so a track change or a play/pause wakes the loop
+        // immediately instead of waiting out the poll. Re-wired whenever the
+        // current session changes (a different app takes over playback).
+        GlobalSystemMediaTransportControlsSession? wiredSession = null;
+        sessions.CurrentSessionChanged += (_, _) => SignalWake();
+
         // Force a full push on every new connection: the display may have
         // rebooted and be showing nothing.
         string? lastTrackKey = null;
@@ -116,9 +191,18 @@ internal static class Program
         // metadata updates.
         var readerTask = ReadCommandsAsync(ws, sessions, ct);
 
+        try
+        {
         while (ws.State == WebSocketState.Open && !ct.IsCancellationRequested)
         {
             var session = sessions.GetCurrentSession();
+
+            // Attach handlers to whichever session is current now.
+            if (!ReferenceEquals(session, wiredSession))
+            {
+                WireSessionEvents(session);
+                wiredSession = session;
+            }
 
             if (session is null)
             {
@@ -134,7 +218,7 @@ internal static class Program
                     }, ct);
                     lastTrackKey = null;
                 }
-                await Task.Delay(PollInterval, ct);
+                await WaitForChangeAsync(ct);
                 continue;
             }
 
@@ -146,7 +230,7 @@ internal static class Program
             catch
             {
                 // The session can vanish between the two calls.
-                await Task.Delay(PollInterval, ct);
+                await WaitForChangeAsync(ct);
                 continue;
             }
 
@@ -172,7 +256,7 @@ internal static class Program
                 // projection cannot marshal. Skip this tick rather than
                 // dropping the whole connection.
                 Console.WriteLine($"  skipped a poll: {ex.Message}");
-                await Task.Delay(PollInterval, ct);
+                await WaitForChangeAsync(ct);
                 continue;
             }
 
@@ -224,16 +308,91 @@ internal static class Program
                 Console.WriteLine($"  {title} - {artist}");
                 lastTrackKey = trackKey;
 
-                // Art is 450 KB; only ship it when the track actually changes.
-                var art = await GetBestArtAsync(title, artist, props, ct);
-                if (art is not null)
+                // Two-stage art, because the good cover is slow to get.
+                //
+                // The iTunes path is two sequential HTTPS round trips -- a
+                // search, then a 1200x1200 download -- plus a decode and
+                // rescale. Measured 3-4 s on real tracks, and it used to run
+                // BEFORE anything was sent, so the disc kept showing the
+                // previous album for all of it.
+                //
+                // Stage 1: the SMTC thumbnail, which Windows already has in
+                // memory. Only 120x120, so it is soft, but it is the right
+                // album and it lands almost instantly.
+                var thumb = await TryGetArtAsync(props);
+                if (thumb is not null)
                 {
-                    await ws.SendAsync(art, WebSocketMessageType.Binary, true, ct);
-                    Console.WriteLine($"    art sent ({art.Length / 1024} KB)");
+                    await SendLock.WaitAsync(ct);
+                    try
+                    {
+                        await ws.SendAsync(thumb, WebSocketMessageType.Binary, true, ct);
+                    }
+                    finally { SendLock.Release(); }
+                    Console.WriteLine($"    thumbnail sent ({thumb.Length / 1024} KB)");
                 }
+
+                // Stage 2: the full-resolution cover, off the critical path --
+                // but only when the thumbnail is actually too small to carry
+                // the disc. YouTube Music hands SMTC a 544x544 image, which is
+                // already larger than the 480 px disc, so for YT Music this
+                // skips the network entirely and the art is simply instant.
+                if (thumb is not null && LastThumbSide >= GoodThumbSide)
+                {
+                    Console.WriteLine(
+                        $"    thumbnail is {LastThumbSide}px — good enough, skipping online lookup");
+                    await WaitForChangeAsync(ct);
+                    continue;
+                }
+
+                // Fire-and-forget so the loop keeps servicing position and
+                // play/pause while the download runs; the firmware crossfades
+                // whatever arrives, so the upgrade reads as the art sharpening
+                // rather than as a second, jarring change.
+                var keyAtRequest = trackKey;
+                coverTask = Task.Run(async () =>
+                {
+                    try
+                    {
+                        var full = await TryFetchCoverAsync(title, artist, ct);
+                        if (full is null) return;
+                        // Drop it if the track moved on while we were fetching --
+                        // otherwise a fast skip paints the wrong album.
+                        if (keyAtRequest != lastTrackKey) return;
+                        await SendLock.WaitAsync(ct);
+                        try
+                        {
+                            // Re-check under the lock, and treat a socket that
+                            // died while we were downloading as a normal
+                            // outcome rather than an error: the main loop is
+                            // already reconnecting and will resend everything.
+                            if (ws.State != WebSocketState.Open) return;
+                            await ws.SendAsync(full, WebSocketMessageType.Binary, true, ct);
+                            Console.WriteLine($"    cover sent ({full.Length / 1024} KB)");
+                        }
+                        finally { SendLock.Release(); }
+                    }
+                    catch (OperationCanceledException) { }
+                    catch (WebSocketException) { /* socket closed mid-upgrade */ }
+                    catch (ObjectDisposedException) { /* socket already gone */ }
+                    catch (InvalidOperationException) { /* aborted between check and send */ }
+                    catch (Exception ex)
+                    {
+                        Console.WriteLine($"    cover upgrade failed: {ex.Message}");
+                    }
+                }, ct);
             }
 
-            await Task.Delay(PollInterval, ct);
+            await WaitForChangeAsync(ct);
+        }
+        }
+        finally
+        {
+            // Let an in-flight cover upgrade finish (or fail) before `using`
+            // disposes the socket underneath it. Without this the download
+            // outlived the session and surfaced as a spurious
+            // "WebSocket is in an invalid state ('Aborted')" disconnect.
+            try { await coverTask.WaitAsync(TimeSpan.FromSeconds(8), CancellationToken.None); }
+            catch { /* best-effort on shutdown */ }
         }
 
         try { await readerTask.WaitAsync(TimeSpan.FromSeconds(1), CancellationToken.None); }
@@ -331,13 +490,52 @@ internal static class Program
                                             CancellationToken ct)
     {
         var json = JsonSerializer.SerializeToUtf8Bytes(payload);
-        await ws.SendAsync(json, WebSocketMessageType.Text, true, ct);
+        // Serialised against the background cover upload — ClientWebSocket
+        // permits only one send in flight, and interleaved frames corrupt the
+        // stream.
+        await SendLock.WaitAsync(ct);
+        try
+        {
+            await ws.SendAsync(json, WebSocketMessageType.Text, true, ct);
+        }
+        finally { SendLock.Release(); }
     }
 
     private static readonly HttpClient Http = new()
     {
         Timeout = TimeSpan.FromSeconds(6),
     };
+
+    // Recently fetched covers, keyed by "artist\ntitle", already packed to
+    // RGB565. Skipping back a track, replaying, or a playlist looping should
+    // not repeat a multi-second download for art we just had. Each entry is
+    // 450 KB, so the cap is deliberately small.
+    private const int CoverCacheMax = 8;
+    private static readonly Dictionary<string, byte[]> CoverCache = new();
+    private static readonly List<string> CoverCacheOrder = new();
+
+    private static byte[]? CoverCacheGet(string key)
+    {
+        lock (CoverCache)
+        {
+            return CoverCache.TryGetValue(key, out var v) ? v : null;
+        }
+    }
+
+    private static void CoverCachePut(string key, byte[] art)
+    {
+        lock (CoverCache)
+        {
+            if (CoverCache.ContainsKey(key)) return;
+            CoverCache[key] = art;
+            CoverCacheOrder.Add(key);
+            while (CoverCacheOrder.Count > CoverCacheMax)
+            {
+                CoverCache.Remove(CoverCacheOrder[0]);
+                CoverCacheOrder.RemoveAt(0);
+            }
+        }
+    }
 
     /// <summary>
     /// Best available cover for the track.
@@ -365,6 +563,14 @@ internal static class Program
     {
         if (string.IsNullOrWhiteSpace(title)) return null;
 
+        var cacheKey = $"{artist}\n{title}";
+        var cached = CoverCacheGet(cacheKey);
+        if (cached is not null)
+        {
+            Console.WriteLine("    cover from cache");
+            return cached;
+        }
+
         try
         {
             var term = Uri.EscapeDataString($"{artist} {title}".Trim());
@@ -383,15 +589,22 @@ internal static class Program
             if (artUrl is null) return null;
 
             // The 100x100 URL is a template: swap the size segment for a real
-            // one. 1200 is the largest most catalogue art actually carries, and
-            // reducing 1200 -> 480 keeps far more detail than 600 -> 480.
-            artUrl = artUrl.Replace("100x100bb", "1200x1200bb");
+            // one.
+            //
+            // 600, not 1200. The disc is 480 px, so 600 already oversamples it
+            // and the extra detail in a 1200 px JPEG is thrown away by the
+            // resize — while costing roughly 4x the bytes on a download that is
+            // the single slowest step in a track change. 600 -> 480 is a mild
+            // reduction that GDI+ handles in one pass.
+            artUrl = artUrl.Replace("100x100bb", "600x600bb");
 
             var bytes = await Http.GetByteArrayAsync(artUrl, ct);
             using var ms = new MemoryStream(bytes);
             using var bmp = new Bitmap(ms);
             Console.WriteLine($"    cover {bmp.Width}x{bmp.Height} from iTunes");
-            return ToRgb565Disc(bmp);
+            var packed = ToRgb565Disc(bmp);
+            CoverCachePut(cacheKey, packed);
+            return packed;
         }
         catch (Exception ex)
         {
@@ -420,6 +633,10 @@ internal static class Program
             ms.Position = 0;
 
             using var source = new Bitmap(ms);
+            // Size is logged because it decides whether the slow online lookup
+            // is worth doing at all -- see LastThumbSide.
+            LastThumbSide = Math.Min(source.Width, source.Height);
+            Console.WriteLine($"    thumbnail {source.Width}x{source.Height} from SMTC");
             return ToRgb565Disc(source);
         }
         catch (Exception ex)
