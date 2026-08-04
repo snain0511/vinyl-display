@@ -60,6 +60,12 @@ static int         bake_y;
 /* Per-pixel-alpha gradient strip behind the track text (PSRAM, built once). */
 static uint8_t    *scrim_buf;
 
+/* The rotated artwork beneath that gradient, refreshed from the record while
+ * the overlay is up so the scrim's alpha has something real to blend against. */
+static lv_color_t *strip_buf;
+static lv_obj_t   *strip_canvas;
+static lv_timer_t *strip_timer;
+
 /* 8x8 Bayer threshold matrix, shared by every gradient in this file. LVGL's
  * RGB565 blend paths quantise both colour (5/6 bits) and mix amounts (5 bits);
  * ordered dithering at the point of quantisation is what keeps ramps smooth. */
@@ -398,23 +404,26 @@ static void build_ring(void)
  * through. One definition, so the layer, the label offsets and the record's
  * reserve can never drift apart — they did, and text at the top of the strip
  * fell outside the reserved rows. */
-#define META_SCRIM_H    116
-#define META_LAYER_H    (META_SCRIM_H + META_RISE_PX)
+/* Scrim height. Single source of truth is Vinyl_Record.h, which the record
+ * uses to size the strip it hands back. */
+#define META_SCRIM_H    VINYL_SCRIM_H
+
+/* Panel rows the record must leave to LVGL while the overlay is up: the scrim
+ * plus the rise the block travels through. */
+#define META_RESERVE_ROWS   (META_SCRIM_H + META_RISE_PX)
 
 static void build_meta(void)
 {
     /* Overlay holding the scrim and both labels, faded as a unit.
      *
-     * Sized to the strip, NOT the screen. Fading a parent means LVGL 8.2
-     * composites the whole object through an intermediate buffer every
-     * animation step; at 480x480 that is 230k pixels re-blended per frame
-     * against a draw buffer holding 1/32 of the screen, so each step became
-     * many passes. That, not the record, is what made the text look glitchy.
-     * At 134 rows it is a sixth of the work and fits the buffer far better. */
+     * Full screen, as in the approved version. The scrim canvas is positioned
+     * relative to this, and the alpha blend depends on the layer covering the
+     * artwork it blends against — shrinking it to the strip moved the labels
+     * and broke the composite. */
     meta_layer = lv_obj_create(scr);
     lv_obj_remove_style_all(meta_layer);
-    lv_obj_set_size(meta_layer, VINYL_DISC_D, META_LAYER_H);
-    lv_obj_align(meta_layer, LV_ALIGN_BOTTOM_MID, 0, 0);
+    lv_obj_set_size(meta_layer, VINYL_DISC_D, VINYL_DISC_D);
+    lv_obj_center(meta_layer);
     lv_obj_clear_flag(meta_layer, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
 
     /* The scrim from the approved mockup: black fading up from the bottom edge
@@ -430,8 +439,49 @@ static void build_meta(void)
     /* 116 tall: the strip top sits at y=364, eight rows ABOVE the title's top —
      * the black rises from the bottom edge, reaches the text, and stops. The
      * taller strips all read as a faint grey box floating above the title. */
+    /* The scrim from the approved mockup: black fading up from the bottom edge
+     * to transparent, with the text sitting on it. LVGL 8.2 objects cannot
+     * fade to transparent, but a canvas in TRUE_COLOR_ALPHA format carries
+     * per-pixel alpha — so the gradient is computed once here, pixel by pixel.
+     * The panel is physically round, so a full-width strip needs no clipping:
+     * its corners fall outside the glass.
+     *
+     * (No shadow styles anywhere: in LVGL 8 `shadow_*` on a label draws a BOX
+     * shadow around the label's rectangle, which showed on the panel as a
+     * rectangular outline. There is no text shadow in 8.2.)
+     *
+     * This canvas only composites correctly if LVGL has the album art in its
+     * own draw buffer to blend against — which means the record must leave
+     * these rows alone while the overlay is up. That is what the bottom
+     * reserve is for; without it the alpha blends against an empty buffer and
+     * the strip reads as a solid black box.
+     *
+     * 116 tall: the strip top sits at y=364, eight rows ABOVE the title's top —
+     * the black rises from the bottom edge, reaches the text, and stops. The
+     * taller strips all read as a faint grey box floating above the title. */
     const int scrim_w = VINYL_DISC_D;
     const int scrim_h = META_SCRIM_H;
+
+    /* The artwork UNDER the scrim, refreshed from the record every frame the
+     * overlay is visible (see meta_strip_timer_cb).
+     *
+     * This is the piece that was missing. At lvgl-final LVGL drew the whole
+     * disc, so the scrim's alpha had artwork to blend against for free. The
+     * record draws the disc straight to the panel now, which left LVGL's draw
+     * buffer empty under the strip — the alpha composited over nothing and the
+     * scrim read as a solid black box. Painting the rotated strip back into an
+     * LVGL canvas restores exactly the situation the design was tuned for. */
+    strip_buf = heap_caps_malloc((size_t)scrim_w * scrim_h * sizeof(lv_color_t),
+                                 MALLOC_CAP_SPIRAM);
+    if (strip_buf != NULL) {
+        memset(strip_buf, 0, (size_t)scrim_w * scrim_h * sizeof(lv_color_t));
+        strip_canvas = lv_canvas_create(meta_layer);
+        lv_canvas_set_buffer(strip_canvas, strip_buf, scrim_w, scrim_h,
+                             LV_IMG_CF_TRUE_COLOR);
+        lv_obj_align(strip_canvas, LV_ALIGN_BOTTOM_MID, 0, 0);
+        lv_obj_clear_flag(strip_canvas, LV_OBJ_FLAG_CLICKABLE);
+    }
+
     scrim_buf = heap_caps_malloc((size_t)scrim_w * scrim_h * 3, MALLOC_CAP_SPIRAM);
     if (scrim_buf != NULL) {
         uint8_t *p = scrim_buf;
@@ -440,7 +490,7 @@ static void build_meta(void)
              * Smootherstep for a zero-slope onset, then gamma 1.7 to keep the
              * whisper zone SHORT: rows hovering at alpha 1..7 are the ones the
              * blend crush and dither turn into a visible speckle veil with a
-             * straight top edge. Init-time float is fine — 160 rows, once. */
+             * straight top edge. Init-time float is fine — 116 rows, once. */
             const float t = (float)y / (float)(scrim_h - 1);
             const float s = t * t * t * (t * (t * 6.0f - 15.0f) + 10.0f);
             uint32_t a32 = (uint32_t)(255.0f * powf(s, 1.7f) + 0.5f);
@@ -472,35 +522,23 @@ static void build_meta(void)
         lv_obj_clear_flag(scrim, LV_OBJ_FLAG_CLICKABLE);
     }
 
-    /* LV_LABEL_LONG_DOT, not SCROLL_CIRCULAR.
-     *
-     * The circular scroll ran a continuous animation on any text wider than
-     * 330 px — permanently, including while the overlay was hidden. Every step
-     * invalidated the label, so LVGL was repainting the bottom strip many times
-     * a second, and each repaint raced the record for those rows. That is what
-     * made the text look glitchy: not the fade, the scroll underneath it.
-     *
-     * The overlay is only up for 4 s at a time, which is not long enough to
-     * read a scrolling line anyway — an ellipsis says "there is more" without
-     * animating anything. */
     title_label = lv_label_create(meta_layer);
     lv_obj_set_width(title_label, 330);
-    lv_label_set_long_mode(title_label, LV_LABEL_LONG_DOT);
+    lv_label_set_long_mode(title_label, LV_LABEL_LONG_SCROLL_CIRCULAR);
     lv_obj_set_style_text_align(title_label, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_set_style_text_color(title_label, COL_TEXT, 0);
     lv_obj_set_style_text_font(title_label, &lv_font_montserrat_16, 0);
     lv_label_set_text(title_label, "Nothing playing");
-    /* Relative to the strip now, not the screen: 372 - (480 - META_LAYER_H). */
-    lv_obj_align(title_label, LV_ALIGN_TOP_MID, 0, 372 - (VINYL_DISC_D - META_LAYER_H));
+    lv_obj_align(title_label, LV_ALIGN_TOP_MID, 0, 372);
 
     artist_label = lv_label_create(meta_layer);
     lv_obj_set_width(artist_label, 330);
-    lv_label_set_long_mode(artist_label, LV_LABEL_LONG_DOT);
+    lv_label_set_long_mode(artist_label, LV_LABEL_LONG_SCROLL_CIRCULAR);
     lv_obj_set_style_text_align(artist_label, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_set_style_text_color(artist_label, COL_TEXT_MUTED, 0);
     lv_obj_set_style_text_font(artist_label, &lv_font_montserrat_14, 0);
     lv_label_set_text(artist_label, "");
-    lv_obj_align(artist_label, LV_ALIGN_TOP_MID, 0, 404 - (VINYL_DISC_D - META_LAYER_H));
+    lv_obj_align(artist_label, LV_ALIGN_TOP_MID, 0, 404);
 
     /* Start hidden: the record is clean until something changes. */
     lv_obj_set_style_opa(meta_layer, LV_OPA_TRANSP, 0);
@@ -519,16 +557,32 @@ static void meta_ty_exec_cb(void *obj, int32_t ty)
     lv_obj_set_style_translate_y((lv_obj_t *)obj, (lv_coord_t)ty, 0);
 }
 
-/* Panel rows the metadata block can cover — exactly the layer's own height.
- * The record stops short of these while the overlay is up. */
-#define META_RESERVE_ROWS   META_LAYER_H
+/* Repaint the artwork under the scrim so it keeps turning with the record.
+ *
+ * Runs only while the overlay is visible. 33 ms is deliberately slower than the
+ * record's own ~45 FPS: this strip is behind a heavy dark gradient and mostly
+ * text, so the eye cannot follow it closely, and every tick costs an LVGL
+ * redraw of the strip. Fast enough that the art is not visibly frozen, slow
+ * enough that it does not fight the render loop. */
+static void meta_strip_timer_cb(lv_timer_t *t)
+{
+    LV_UNUSED(t);
+    if (strip_buf == NULL || strip_canvas == NULL) return;
+    if (Vinyl_Record_GetStrip((uint16_t *)strip_buf, META_SCRIM_H)) {
+        lv_obj_invalidate(strip_canvas);
+    }
+}
 
 static void meta_hidden_cb(lv_anim_t *a)
 {
     LV_UNUSED(a);
+    lv_obj_add_flag(meta_layer, LV_OBJ_FLAG_HIDDEN);
+    if (strip_timer) {
+        lv_timer_del(strip_timer);
+        strip_timer = NULL;
+    }
     /* Only now is the strip really free — releasing it when the fade STARTS
      * would let the record paint over text that is still visible. */
-    lv_obj_add_flag(meta_layer, LV_OBJ_FLAG_HIDDEN);
     Vinyl_Record_SetBottomReserve(0);
 }
 
@@ -536,9 +590,14 @@ static void meta_set_shown(bool shown)
 {
     if (shown) {
         lv_obj_clear_flag(meta_layer, LV_OBJ_FLAG_HIDDEN);
-        /* Claim the strip before the first frame of the fade, so the record is
-         * already off those rows by the time any text is drawn. */
+        /* Claim the strip and paint the first frame of artwork into it BEFORE
+         * the fade starts, so the scrim never blends against an empty buffer
+         * even for one frame. */
         Vinyl_Record_SetBottomReserve(META_RESERVE_ROWS);
+        meta_strip_timer_cb(NULL);
+        if (strip_timer == NULL) {
+            strip_timer = lv_timer_create(meta_strip_timer_cb, 33, NULL);
+        }
     }
     /* Kill any anims in flight first — a reveal landing mid-hide otherwise
      * starts from a half-faded value and the motion stutters. */

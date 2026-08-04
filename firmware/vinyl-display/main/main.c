@@ -202,7 +202,7 @@ static void Vinyl_Render_Task(void *arg)
             if (fps < 35.0f || worst_us > 40000) {
                 extern uint32_t vinyl_rec_us_clear, vinyl_rec_us_rot, vinyl_rec_us_push;
                 ESP_LOGW(MAIN_TAG,
-                         "record slow: %.1f FPS, %u us/frame (vignette %u, rotate %u, push %u) worst %u",
+                         "record slow: %.1f FPS, %u us/frame (scrim %u, rotate %u, push %u) worst %u",
                          fps, (unsigned)(draw_us_total / (frames ? frames : 1)),
                          (unsigned)vinyl_rec_us_clear, (unsigned)vinyl_rec_us_rot,
                          (unsigned)vinyl_rec_us_push, (unsigned)worst_us);

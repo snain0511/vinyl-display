@@ -83,10 +83,11 @@ uint16_t *pending_art = nullptr;      /* freshly baked, waiting to mix in */
 bool      xfade_active = false;
 int64_t   xfade_start_us = 0;
 
-/* Rows at the bottom of the panel the record must not touch — see
- * Vinyl_Record_SetBottomReserve. Written from the LVGL thread, read from the
- * render task; a plain int is fine, since a torn read cannot happen on a
- * 32-bit aligned word and a frame late either way is invisible. */
+/* Rows at the bottom of the panel the record must leave to LVGL while the
+ * metadata overlay is up — see Vinyl_Record_SetBottomReserve. Written from the
+ * LVGL thread, read from the render task; a plain int is fine, since a torn
+ * read cannot happen on a 32-bit aligned word and a frame either way is
+ * invisible. */
 volatile int bottom_reserve = 0;
 
 /* ── Vignette ───────────────────────────────────────────────────────────────
@@ -312,6 +313,13 @@ extern "C" bool Vinyl_Record_Init(void)
              (unsigned)internal_total, (unsigned)internal_free);
 
     /* Band buffer in internal SRAM — setPsram(false) is the whole point.
+     *
+     * The band is the one buffer that MUST stay internal. It is written
+     * scattered (the rotation lands wherever the inverse transform points) and
+     * then read linearly by the DMA, and it is small; the source is read
+     * scattered too but is far larger, so internal RAM is spent on the band
+     * first and whatever is left decides the source resolution.
+     *
      * Falls back to PSRAM rather than giving up: a slower spin is still a
      * spinning record, and with the disc no longer drawn by LVGL a failure
      * here would leave the screen with no record at all. */
@@ -596,8 +604,10 @@ extern "C" void Vinyl_Record_Draw(float angle_deg)
     const int   c    = VINYL_RECORD_D / 2;
     const int32_t spindle_r2 = SPINDLE_R * SPINDLE_R;
 
-    /* While the metadata overlay is up, LVGL owns the bottom strip. Stopping
-     * short of it is what keeps the two renderers off each other's pixels. */
+    /* While the metadata overlay is up, LVGL owns the bottom strip: it draws
+     * the disc there itself (via Vinyl_Record_GetStrip) and blends the alpha
+     * scrim over it. Stopping short is what keeps the two off each other's
+     * pixels. */
     const int y_limit = VINYL_RECORD_D - bottom_reserve;
 
     for (int by = 0; by < y_limit; by += VINYL_BAND_H) {
@@ -623,6 +633,11 @@ extern "C" void Vinyl_Record_Draw(float angle_deg)
             band_sprite->fillRect(x0, y - by, x1 - x0 + 1, 1, TFT_BLACK);
         }
 
+        /* Non-AA. Re-tested with the source at 192 px in internal SRAM, in case
+         * the earlier 189 ms measurement was an artifact of the 480 px PSRAM
+         * source it was taken with: it is not. 162 ms rotate, 5.4 FPS. The AA
+         * path blends every destination pixel through argb8888 and that cost is
+         * structural, not a memory effect. */
         src_sprite->pushRotateZoom(band_sprite,
                                    VINYL_RECORD_D / 2.0f,
                                    VINYL_RECORD_D / 2.0f - (float)by,
@@ -631,14 +646,11 @@ extern "C" void Vinyl_Record_Draw(float angle_deg)
 
         const int64_t t_rot = esp_timer_get_time();
 
-        /* Spindle hole only — the vignette is already baked into the source by
-         * Vinyl_Record_SetArt.
-         *
-         * That works because the vignette is radially symmetric about the same
-         * centre the record turns about, so a source pixel keeps its radius
-         * under rotation and the baked falloff lands on the same screen radius
-         * at every angle. Applying it per frame instead measured ~16 ms over
-         * ~180k pixels, which is most of the budget between 16 FPS and 40.
+        /* Spindle hole. The vignette is already baked into the source by
+         * Vinyl_Record_SetArt — that works because it is radially symmetric
+         * about the same centre the record turns about, so a source pixel keeps
+         * its radius under rotation. Applying it per frame instead measured
+         * ~16 ms over ~180k pixels, most of the budget between 16 and 40 FPS.
          *
          * Only the rows that actually cross the spindle are touched. */
         for (int y = first; y <= last; y++) {
@@ -655,6 +667,7 @@ extern "C" void Vinyl_Record_Draw(float angle_deg)
             if (sb > x1) sb = x1;
             for (int x = sa; x <= sb; x++) dst[x] = 0;
         }
+
 
         const int64_t t1 = esp_timer_get_time();
 
@@ -707,4 +720,49 @@ extern "C" void Vinyl_Record_SetBottomReserve(int rows)
     if (rows < 0) rows = 0;
     if (rows > VINYL_RECORD_D) rows = VINYL_RECORD_D;
     bottom_reserve = rows;
+}
+
+extern "C" bool Vinyl_Record_GetStrip(uint16_t *dst, int rows)
+{
+    if (!ready || dst == nullptr || rows <= 0) return false;
+    if (rows > VINYL_RECORD_D) rows = VINYL_RECORD_D;
+
+    /* Same inverse rotation the render loop uses, but writing into the
+     * caller's buffer instead of the band. Called from the LVGL thread once
+     * per frame while the overlay is up — a strip is ~56k pixels, far cheaper
+     * than the full disc, and it is the only way LVGL's alpha scrim can have
+     * real artwork to blend against. */
+    const float rad = current_angle * 3.14159265358979f / 180.0f;
+    const float scale = (float)VINYL_RECORD_SRC_D / (float)VINYL_RECORD_D;
+    const int32_t cos_fp = (int32_t)(cosf(rad) * scale * 65536.0f);
+    const int32_t sin_fp = (int32_t)(sinf(rad) * scale * 65536.0f);
+    const int32_t half_src = (VINYL_RECORD_SRC_D << 16) / 2;
+    const int c = VINYL_RECORD_D / 2;
+    const uint16_t *src = (const uint16_t *)src_sprite->getBuffer();
+
+    const int y_start = VINYL_RECORD_D - rows;
+
+    for (int y = y_start; y < VINYL_RECORD_D; y++) {
+        uint16_t *out = dst + (size_t)(y - y_start) * VINYL_RECORD_D;
+        const int x0 = row_x0[y], x1 = row_x1[y];
+
+        /* Outside the disc stays black — the panel is round, so these corners
+         * are never visible anyway. */
+        for (int x = 0; x < VINYL_RECORD_D; x++) out[x] = 0;
+        if (x1 < x0) continue;
+
+        const int dy = y - c;
+        int dx = x0 - c;
+        int32_t sx = half_src + dx * cos_fp + dy * sin_fp;
+        int32_t sy = half_src - dx * sin_fp + dy * cos_fp;
+
+        for (int x = x0; x <= x1; x++, sx += cos_fp, sy -= sin_fp) {
+            const uint32_t ux = (uint32_t)sx >> 16;
+            const uint32_t uy = (uint32_t)sy >> 16;
+            if (ux >= (uint32_t)VINYL_RECORD_SRC_D ||
+                uy >= (uint32_t)VINYL_RECORD_SRC_D) continue;
+            out[x] = src[uy * VINYL_RECORD_SRC_D + ux];
+        }
+    }
+    return true;
 }

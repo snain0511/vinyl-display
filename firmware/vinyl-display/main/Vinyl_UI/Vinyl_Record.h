@@ -19,25 +19,33 @@ extern "C" {
 
 /* Art source diameter. Rotation upscales this to the 480 px disc.
  *
- * Sized to fit in INTERNAL SRAM, which matters more than raw resolution. With
- * the source in PSRAM the rotation shares that bus with the art bake at every
- * track change, and single frames stretched to ~160 ms against a 20 ms budget
- * — task priority cannot fix bus contention, only moving off the bus can.
+ * This is a hard trade between sharpness and frame rate, and the deciding
+ * constraint is internal SRAM. ~223 KB is free when the record initialises, of
+ * which esp_wifi_init needs ~110 KB (it aborts outright below that, measured
+ * twice) and the band buffer takes 15 KB. Only a source under ~95 KB can be
+ * internal, and being internal is worth a lot: in PSRAM the rotation shares
+ * that bus with the art bake at every track change.
  *
- * The internal budget is hard: ~225 KB free at record init, of which WiFi's
- * esp_wifi_init needs ~110 KB (it aborts outright below that, measured twice)
- * and the band buffer takes 15 KB. That leaves ~74 KB, which is 192 px square
- * at RGB565.
+ * Measured on hardware:
+ *   192 px ( 74 KB, internal)  45-50 FPS steady, but visibly soft — 2.5x upscale
+ *   240 px (115 KB, PSRAM)     ~34 FPS, clearly sharper
+ *   360 px (259 KB, PSRAM)     ~19-26 FPS
+ *   480 px (450 KB, PSRAM)     ~14.6 FPS, sharpest
  *
- * Measured alternatives, all with the source in PSRAM:
- *   256 px (131 KB)  ~22-47 FPS, wild swings on every bake
- *   360 px (259 KB)  ~19-26 FPS
- *   480 px (450 KB)  ~14.6 FPS steady, sharpest
+ * 240 chosen: 192 was picked when smoothness was the open complaint, and it
+ * fixed that, but it upscales 2.5x and reads as blurry on real album art. At
+ * 34 FPS the spin is still well clear of where stutter becomes visible, and
+ * the 2x upscale is a noticeable step up in detail. If the rotation ever needs
+ * to be faster again, dropping back to 192 is a one-line change — but it will
+ * look softer, and that is the whole trade.
  *
- * 192 px is softer than 256 at rest, but it is the only size that renders at a
- * steady rate, and a spinning disc hides softness far better than it hides
- * stutter. The treated art is box-filtered down to this size in Vinyl_UI.c. */
-#define VINYL_RECORD_SRC_D  192
+ * pushRotateZoomWithAA was re-tested here as a way to have both: it would
+ * interpolate the upscale instead of replicating pixels. It costs 162 ms per
+ * frame (5.4 FPS) even with a small internal source — the argb8888 blend is
+ * structural, not a memory effect. Not viable.
+ *
+ * The treated art is box-filtered down to this size in Vinyl_UI.c. */
+#define VINYL_RECORD_SRC_D  240
 
 /* Track-change dissolve, ms. The old cover mixes into the new one over this
  * long, one step per rendered frame. Long enough to read as a transition,
@@ -72,13 +80,29 @@ bool Vinyl_Record_Init(void);
  * already carrying the vignette treatment. Copied immediately. */
 void Vinyl_Record_SetArt(const uint16_t *rgb565);
 
-/* Rows [0, y) that the record must leave alone, counted from the bottom of the
- * panel. While the metadata overlay is up, LVGL owns that strip: without this
- * the record blits over the text every frame and LVGL repaints it right after,
- * so the two fight for the same pixels through the panel mutex — which showed
- * as the text tearing and the whole UI lagging while the overlay was visible.
- * Zero re-enables the full disc. */
+/* Height of the text scrim, in panel rows from the bottom edge. LVGL draws the
+ * scrim itself (a TRUE_COLOR_ALPHA canvas, exactly as in the approved design);
+ * this constant only tells the record how many rows to stay off. */
+#define VINYL_SCRIM_H     116
+
+/* Rows at the bottom of the panel the record must leave to LVGL, counted from
+ * the bottom edge. Zero re-enables the full disc.
+ *
+ * The scrim is a per-pixel-alpha canvas, so it can only composite against
+ * whatever LVGL has in its own draw buffer. While the overlay is up the record
+ * must therefore stop short of those rows AND LVGL must be drawing the disc
+ * there — see Vinyl_Record_GetStrip, which hands the rotated pixels back for
+ * exactly that. Without both halves the alpha blends against an empty buffer
+ * and the strip paints as a solid black box. */
 void Vinyl_Record_SetBottomReserve(int rows);
+
+/* Copy `rows` rows of the current rotated disc, ending at the panel's bottom
+ * edge, into `dst` (VINYL_RECORD_D pixels per row, RGB565).
+ *
+ * This is what lets LVGL's scrim blend against real artwork: the record renders
+ * the strip on request, LVGL paints it into its canvas, and the alpha gradient
+ * then has something underneath it. Returns false if the record is not ready. */
+bool Vinyl_Record_GetStrip(uint16_t *dst, int rows);
 
 /* Composite the record at `angle_deg` and push it to the panel. Call from the
  * render loop; cost is independent of the angle value. */
