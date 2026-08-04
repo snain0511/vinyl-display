@@ -107,6 +107,16 @@ void Vinyl_Record_SetArt(const uint16_t *rgb565);
  * once per frame and a frame's lag is invisible. */
 void Vinyl_Record_SetScrim(int reveal_0_256);
 
+/* Print a coarse ASCII luminance map of the composed disc, plus the scrim
+ * curve, to the console. Not called by anything — wire it to a timer or a
+ * gesture when something looks wrong.
+ *
+ * Worth keeping: several wrong diagnoses came from reasoning about how this
+ * pipeline *should* look instead of measuring it. This is what finally
+ * separated "the scrim is broken" from "the test pattern has a white stripe
+ * exactly where the scrim is". */
+void Vinyl_Record_DumpFrame(void);
+
 /* Composite the record at `angle_deg` and push it to the panel. Call from the
  * render loop; cost is independent of the angle value. */
 void Vinyl_Record_Draw(float angle_deg);

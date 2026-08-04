@@ -712,14 +712,29 @@ extern "C" void Vinyl_Record_Draw(float angle_deg)
                 /* Sample the curve at the row's position within the FULL ramp,
                  * so the gradient keeps its shape as it grows rather than being
                  * squashed into whatever height is currently showing. */
-                const uint32_t k = scrim_keep[from_bottom];
-                if (k >= VIG_ONE) continue;
+                const uint32_t k_row = scrim_keep[from_bottom];
+                if (k_row >= VIG_ONE) continue;
 
                 const int x0 = row_x0[y], x1 = row_x1[y];
                 uint16_t *dst = band + (size_t)(y - by) * VINYL_RECORD_D;
                 const uint8_t *bayer_row = bayer8[y & 7];
 
+                /* Straight multiply by the row's keep factor.
+                 *
+                 * An earlier version tried to "avoid double-darkening" by
+                 * dividing the row factor by the vignette's. That was wrong in
+                 * the worst way: where the vignette had already darkened a
+                 * pixel, k_vig is small, so k_row/k_vig came out GREATER than
+                 * 1 and the scrim BRIGHTENED the bottom of the disc. The frame
+                 * dump showed it plainly — the scrim band was the lightest
+                 * part of the picture.
+                 *
+                 * Compounding is fine here and is what the approved design did:
+                 * the vignette is a property of the artwork and the scrim is a
+                 * shadow laid over the finished disc. Two multiplies is what a
+                 * shadow over a vignetted image physically looks like. */
                 for (int x = x0; x <= x1; x++) {
+                    const uint32_t k = k_row;
                     const uint16_t p = dst[x];
                     const uint32_t th = bayer_row[x & 7];
                     uint32_t r = (((p >> 11) & 0x1F) * k + (th << 6)) >> 12;
@@ -785,4 +800,72 @@ extern "C" void Vinyl_Record_SetScrim(int reveal_0_256)
     if (reveal_0_256 < 0) reveal_0_256 = 0;
     if (reveal_0_256 > 256) reveal_0_256 = 256;
     scrim_reveal = reveal_0_256;
+}
+
+/* Dump a coarse ASCII rendering of the disc to the console.
+ *
+ * Debugging this by photograph has cost several wrong diagnoses — the panel is
+ * the only source of truth and it was not visible from here. This samples the
+ * composed band as it is drawn and prints a luminance map, which is enough to
+ * see a seam, a black slab, or a scrim that is crushing the rim, without
+ * needing a camera. */
+extern "C" void Vinyl_Record_DumpFrame(void)
+{
+    if (!ready) return;
+
+    const int STEP = 16;                       /* 30x30 cells over 480 px */
+    const uint16_t *src = (const uint16_t *)src_sprite->getBuffer();
+    if (src == nullptr) return;
+
+    const float rad = current_angle * 3.14159265358979f / 180.0f;
+    const float scale = (float)VINYL_RECORD_SRC_D / (float)VINYL_RECORD_D;
+    const int32_t cos_fp = (int32_t)(cosf(rad) * scale * 65536.0f);
+    const int32_t sin_fp = (int32_t)(sinf(rad) * scale * 65536.0f);
+    const int32_t half_src = (VINYL_RECORD_SRC_D << 16) / 2;
+    const int c = VINYL_RECORD_D / 2;
+    const int shown = (VINYL_SCRIM_H * scrim_reveal) >> 8;
+
+    printf("--- frame: angle=%.1f scrim_reveal=%d shown=%d ---\n",
+           (double)current_angle, scrim_reveal, shown);
+    /* Print the scrim curve itself so its effect can be read directly rather
+     * than inferred from artwork that has its own bright and dark regions. */
+    printf("scrim keep (bottom->up, %% of original brightness): ");
+    for (int i = 0; i < VINYL_SCRIM_H; i += 12) {
+        printf("%lu ", (unsigned long)(scrim_keep[i] * 100 / VIG_ONE));
+    }
+    printf("\n");
+
+    for (int y = 0; y < VINYL_RECORD_D; y += STEP) {
+        char line[VINYL_RECORD_D / 16 + 2];
+        int n = 0;
+        for (int x = 0; x < VINYL_RECORD_D; x += STEP) {
+            const int dx = x - c, dy = y - c;
+            const int32_t r2 = dx * dx + dy * dy;
+            if (r2 > (VINYL_RECORD_D / 2) * (VINYL_RECORD_D / 2)) {
+                line[n++] = ' ';                       /* outside the disc */
+                continue;
+            }
+            /* Sample the rotated source, then apply vignette and scrim exactly
+             * as the draw loop does. */
+            int32_t sx = half_src + dx * cos_fp + dy * sin_fp;
+            int32_t sy = half_src - dx * sin_fp + dy * cos_fp;
+            const uint32_t ux = (uint32_t)sx >> 16, uy = (uint32_t)sy >> 16;
+            uint32_t lum = 0;
+            if (ux < (uint32_t)VINYL_RECORD_SRC_D &&
+                uy < (uint32_t)VINYL_RECORD_SRC_D) {
+                const uint16_t p = src[uy * VINYL_RECORD_SRC_D + ux];
+                lum = (((p >> 11) & 0x1F) * 2 + ((p >> 5) & 0x3F) + (p & 0x1F) * 2) / 4;
+            }
+            /* The source already carries the vignette, so only the scrim is
+             * applied here — same straight multiply as the draw loop. */
+            const int from_bottom = VINYL_RECORD_D - 1 - y;
+            if (from_bottom < shown) {
+                lum = lum * scrim_keep[from_bottom] / VIG_ONE;
+            }
+            line[n++] = " .:-=+*#%@"[lum > 63 ? 9 : (lum * 10) / 64];
+        }
+        line[n] = '\0';
+        printf("%s\n", line);
+    }
+    printf("--- end ---\n");
 }

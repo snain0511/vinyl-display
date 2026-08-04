@@ -111,9 +111,16 @@ static void Vinyl_SelfTest(lv_timer_t *t)
                     if ((x < VINYL_ART_D / 2) != (y < VINYL_ART_D / 2)) {
                         v = lv_color_mix(c, lv_color_black(), 160);
                     }
-                    if (y > VINYL_ART_D * 3 / 4) {
-                        v = lv_color_white();      /* a hard white band */
-                    }
+                    /* The hard white band is GONE.
+                     *
+                     * It sat across the bottom quarter of the cover — exactly
+                     * where the text scrim falls — and being pure white it
+                     * stayed the brightest thing on the panel even at the
+                     * scrim's 9%. That made the shadow look broken and cost
+                     * several wrong diagnoses: the scrim was working the whole
+                     * time, it was just being judged against a stripe designed
+                     * to be maximally bright. The quadrants alone are enough to
+                     * show rotation and washed-out rendering. */
                     px[y * VINYL_ART_D + x] = v;
                 }
             }
