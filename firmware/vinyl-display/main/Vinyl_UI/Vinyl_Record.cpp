@@ -76,54 +76,54 @@ volatile int bottom_reserve = 0;
 
 /* ── Vignette ───────────────────────────────────────────────────────────────
  *
- * A per-radius KEEP factor, applied to every pixel as it is written. The disc
- * is centred and the vignette is radially symmetric, which means it does not
- * rotate with the artwork — so it does NOT belong in the source bitmap. Baking
- * it into the art (the old approach) meant it had to survive the resample down
- * to the source sprite, and it silently did not.
+ * A per-radius KEEP factor baked into the source artwork once per track (see
+ * Vinyl_Record_SetArt). That is valid only because the vignette is radially
+ * symmetric about the same centre the record turns about: a source pixel keeps
+ * its radius under rotation, so the baked falloff lands on the same screen
+ * radius at every angle.
  *
- * Applied here instead, in the rotation's own write loop: it costs one table
- * lookup and three multiplies per pixel on data already in registers, and it
- * is exact regardless of source resolution.
+ * It was applied per frame at first, which was correct but cost ~16 ms over
+ * ~180k pixels — most of the budget between 16 FPS and 40. Baking moves that
+ * cost to a track change, where it hides behind the art crossfade.
  *
- * 5 bits of index per unit radius (r << 5) so the ramp is finer than the eye
- * or the 565 quantiser can resolve — an integer-radius table produced visible
- * concentric steps, which is the artifact this whole pipeline exists to avoid.
- */
-/* One entry per r2/VIG_R2_STEP, as a POWER OF TWO so the index is a shift.
+ * Indexed by r SQUARED, not by r. Indexing by radius needs a sqrt per pixel;
+ * that alone measured ~100 ms/frame (7 FPS) when this ran per frame, and it is
+ * still the right call in the bake. r2 is already computed for the disc bounds
+ * test, so the lookup is free beyond the load. The table is correspondingly
+ * non-linear in r, which costs nothing: it is built once from the smootherstep
+ * curve below.
  *
- * A divide here was measured at ~34 ms/frame for the vignette pass alone —
- * more than the rotation it decorates. r2 grows fastest at the rim where the
- * ramp lives, so even a coarse step in r2 is fine radial resolution out there,
- * which is the only place the curve is not flat. */
+ * The step is a POWER OF TWO so the index is a shift — a divide here measured
+ * ~34 ms/frame on its own. r2 grows fastest at the rim, which is exactly where
+ * the ramp lives and the only place the curve is not flat, so even a coarse
+ * step in r2 is fine radial resolution where it matters. */
 constexpr int VIG_R2_SHIFT = 3;                  /* step of 8 */
 constexpr int VIG_LEN =
     (((VINYL_RECORD_D / 2) * (VINYL_RECORD_D / 2)) >> VIG_R2_SHIFT) + 2;
+
 /* 0..4096, a 12-bit keep factor. 6 bits was not enough: the factor itself
  * became the coarsest step in the chain and re-quantised the ramp before the
  * dither could hide anything. The factor must be finer than the LSB it is
- * eventually rounded to.
- *
- * Indexed by r SQUARED, not by r. Indexing by radius needs a sqrt per pixel,
- * and at ~180k pixels a frame that alone cost ~100 ms — measured, 7 FPS. r2 is
- * already computed for the disc bounds test, so this makes the vignette free
- * beyond the load itself. The table is correspondingly non-linear in r, which
- * costs nothing: it is built once from the same smootherstep curve. */
+ * eventually rounded to. */
 uint16_t *vig_keep = nullptr;
 constexpr uint32_t VIG_ONE = 4096;
-
-/* r2 below which the vignette is exactly 1.0 — the flat centre. Computed at
- * init from the same curve, so the two can never disagree. Rows skip this
- * span wholesale instead of looking up a table entry that means "do nothing"
- * for what is most of the disc. */
-int32_t vig_flat_r2 = 0;
 
 /* Where the falloff starts, as a fraction of the disc radius, and how dark the
  * rim gets. Tuned to leave the album art untouched across the middle and put
  * the whole ramp in the outer third — a vignette that starts too early reads
  * as a grey wash over the artwork rather than as a lit object. */
-constexpr float VIG_START_FRAC = 0.62f;
-constexpr float VIG_RIM_KEEP   = 0.06f;   /* 6% brightness at the very rim */
+constexpr float VIG_START_FRAC = 0.58f;
+constexpr float VIG_RIM_KEEP   = 0.04f;   /* 4% brightness at the very rim */
+
+/* The curve is shaped in PERCEPTUAL space, not linear light.
+ *
+ * A smootherstep applied straight to the linear keep factor spends most of its
+ * travel in the top half of the range, where the eye is least sensitive, and
+ * then falls off a cliff near the rim. Human brightness response is roughly a
+ * 2.2 gamma, so easing the curve in that space and converting back puts the
+ * perceived midpoint of the fade where the geometric midpoint is — the ramp
+ * reads as even instead of bunched at the dark end. */
+constexpr float VIG_GAMMA = 2.2f;
 
 /* 8x8 Bayer, scaled to the fractional bits the blend carries.
  *
@@ -160,23 +160,23 @@ void build_vignette()
         if (r > r_stop) {
             float t = (r - r_stop) / (r_max - r_stop);
             if (t > 1.0f) t = 1.0f;
-            /* Smootherstep: zero slope at both ends, so neither the onset nor
-             * the rim shows a crease. */
+            /* Smootherstep: zero first AND second derivative at both ends, so
+             * neither the onset nor the rim landing shows a crease. */
             const float s = t * t * t * (t * (t * 6.0f - 15.0f) + 10.0f);
-            keep = 1.0f - s * (1.0f - VIG_RIM_KEEP);
+
+            /* Interpolate in perceptual space, then convert back to linear.
+             * Easing the linear factor directly bunches the whole visible part
+             * of the fade into the last few percent of the radius. */
+            const float lum_hi = 1.0f;
+            const float lum_lo = powf(VIG_RIM_KEEP, 1.0f / VIG_GAMMA);
+            const float lum    = lum_hi - s * (lum_hi - lum_lo);
+            keep = powf(lum, VIG_GAMMA);
         }
         int k = (int)(keep * (float)VIG_ONE + 0.5f);
         if (k < 0) k = 0; else if (k > (int)VIG_ONE) k = (int)VIG_ONE;
         vig_keep[i] = (uint16_t)k;
     }
 
-    /* Largest r2 whose entry is still fully bright, taken from the table
-     * itself so the fast-path skip and the curve cannot drift apart. */
-    vig_flat_r2 = 0;
-    for (int i = 0; i < VIG_LEN; i++) {
-        if (vig_keep[i] < VIG_ONE) break;
-        vig_flat_r2 = i << VIG_R2_SHIFT;
-    }
 }
 
 /* Per-row horizontal span of the inscribed circle, precomputed at init.
@@ -396,24 +396,68 @@ extern "C" void Vinyl_Record_SetArt(const uint16_t *rgb565)
         (int32_t)(((int64_t)VINYL_RECORD_D * VINYL_RECORD_D << 16) /
                   ((int64_t)VINYL_RECORD_SRC_D * VINYL_RECORD_SRC_D));
 
+    /* Supersample the falloff inside each source pixel.
+     *
+     * The source is upscaled ~2.5x to reach the disc, so one source pixel
+     * covers a 2.5 px span on screen. Evaluating the curve once at the pixel
+     * centre bakes a staircase that the upscale then magnifies — visible as
+     * soft concentric steps in the ramp, which is precisely the artifact this
+     * pipeline exists to avoid.
+     *
+     * Averaging the keep factor over a 4x4 grid inside the pixel evaluates the
+     * curve at finer-than-disc resolution, so what gets baked is the mean
+     * brightness over the area the pixel will actually occupy. This is a bake,
+     * not a per-frame cost — 16 samples per pixel is affordable exactly once
+     * per track.
+     *
+     * Offsets are at quarter-pixel steps, in 16.16 relative to the centre. */
+    constexpr int SS = 4;                       /* 4x4 samples per pixel */
+    constexpr int32_t SS_ONE = 1 << 16;
+
     for (int y = 0; y < VINYL_RECORD_SRC_D; y++) {
-        const int dy  = y - sc;
-        const int dy2 = dy * dy;
         const uint8_t *bayer_row = bayer8[y & 7];
         const uint16_t *s = rgb565 + (size_t)y * VINYL_RECORD_SRC_D;
         uint16_t *d = dst + (size_t)y * VINYL_RECORD_SRC_D;
 
-        int dx = -sc;
-        int32_t r2 = dx * dx + dy2;
-
-        for (int x = 0; x < VINYL_RECORD_SRC_D; x++, r2 += (dx << 1) + 1, dx++) {
-            /* Source radius -> disc radius, so one LUT serves both spaces. */
-            const int32_t disc_r2 = (int32_t)(((int64_t)r2 * r2_scale) >> 16);
-            const int idx = disc_r2 >> VIG_R2_SHIFT;
-            const uint32_t k = vig_keep[idx < VIG_LEN ? idx : VIG_LEN - 1];
-
+        for (int x = 0; x < VINYL_RECORD_SRC_D; x++) {
             const uint16_t p = s[x];
-            if (k == VIG_ONE) { d[x] = p; continue; }
+
+            /* Cheap reject: if the whole pixel is deep in the flat centre,
+             * skip the 16 samples. Uses the pixel's far corner, so it only
+             * fires where every sample would have returned VIG_ONE. */
+            const int fdx = (x > sc ? x + 1 - sc : sc - x);
+            const int fdy = (y > sc ? y + 1 - sc : sc - y);
+            const int32_t far_r2 =
+                (int32_t)(((int64_t)(fdx * fdx + fdy * fdy) * r2_scale) >> 16);
+            if ((far_r2 >> VIG_R2_SHIFT) < VIG_LEN &&
+                vig_keep[far_r2 >> VIG_R2_SHIFT] == VIG_ONE) {
+                d[x] = p;
+                continue;
+            }
+
+            uint32_t k_sum = 0;
+            for (int sy = 0; sy < SS; sy++) {
+                /* Sample centres: -3/8, -1/8, +1/8, +3/8 of a pixel. */
+                const int32_t oy = ((2 * sy + 1) * SS_ONE) / (2 * SS) - SS_ONE / 2;
+                const int32_t dy_fp = ((int32_t)(y - sc) << 16) + oy;
+                const int64_t dy2_fp = ((int64_t)dy_fp * dy_fp) >> 16;
+
+                for (int sx = 0; sx < SS; sx++) {
+                    const int32_t ox = ((2 * sx + 1) * SS_ONE) / (2 * SS) - SS_ONE / 2;
+                    const int32_t dx_fp = ((int32_t)(x - sc) << 16) + ox;
+                    const int64_t dx2_fp = ((int64_t)dx_fp * dx_fp) >> 16;
+
+                    const int32_t r2_s = (int32_t)((dx2_fp + dy2_fp) >> 16);
+                    const int32_t disc_r2 =
+                        (int32_t)(((int64_t)r2_s * r2_scale) >> 16);
+                    int idx = disc_r2 >> VIG_R2_SHIFT;
+                    if (idx >= VIG_LEN) idx = VIG_LEN - 1;
+                    k_sum += vig_keep[idx];
+                }
+            }
+            const uint32_t k = k_sum / (SS * SS);
+
+            if (k >= VIG_ONE) { d[x] = p; continue; }
 
             const uint32_t th = bayer_row[x & 7];
             uint32_t r = (((p >> 11) & 0x1F) * k + (th << 6)) >> 12;
