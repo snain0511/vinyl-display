@@ -105,8 +105,21 @@ int64_t           meta_phase_us = 0;     /* when the current phase began */
 int               meta_opa = 0;          /* 0..256, published for the dump */
 int               meta_rise = VINYL_META_RISE_PX;
 
-/* Progress ring, permille. Negative hides it. */
-volatile int ring_permille = -1;
+/* ── Progress ring position ─────────────────────────────────────────────────
+ *
+ * Held as the last reported position plus the wall-clock time it was reported,
+ * rather than as a permille, so the ring can be interpolated forward between
+ * updates. SMTC reports about once a second; drawing only what it reports made
+ * the ring tick in ~1/240th-of-a-turn jumps instead of sweeping.
+ *
+ * Written from the LVGL thread, read from the render task. The two int32s and
+ * the int64 are read in one place and used together, so a torn read across an
+ * update would at worst show one frame at the previous position — invisible,
+ * and self-correcting on the next frame. */
+volatile uint32_t pos_base_ms = 0;      /* last reported position */
+volatile uint32_t pos_dur_ms  = 0;      /* 0 = hide the ring */
+volatile int64_t  pos_at_us   = 0;      /* when it was reported */
+volatile int      pos_playing = 0;      /* advance only while playing */
 
 /* Per-row keep factor for the scrim, indexed from the panel's BOTTOM edge up.
  * Built once at init from the same smootherstep+gamma curve the design was
@@ -274,11 +287,18 @@ void build_vignette()
 
 /* Blend `src` over `dst` at coverage `a` (0..256), both RGB565.
  *
- * Channels are separated into a 32-bit word so all three lerp in one multiply
- * each rather than three separate unpack/pack rounds. R and B occupy bits
- * 0-4 / 16-20 after the split and G stays in place, which is the standard
- * 0x07E0F81F trick: the two halves cannot carry into one another as long as the
- * blend factor is <= 256, so one mask cleans up both.
+ * Per channel, unpacked. The obvious optimisation here is the packed
+ * (dst | dst << 16) & 0x07E0F81F trick that lerps all three channels in one
+ * multiply — DO NOT reintroduce it in the form `((s - d) * a >> 8) + d`. That
+ * expression underflows: when a channel of `src` is darker than the same
+ * channel of `dst`, the subtraction borrows across the channel boundaries
+ * inside the packed word and corrupts its neighbours. On hardware it rendered
+ * near-white text as magenta, because the red field borrowed into blue.
+ *
+ * A packed version has to be written with the two products added rather than
+ * subtracted (s*a + d*(256-a)), which needs the halves kept clear of each
+ * other's overflow and is worth doing only if this shows up in a profile. It
+ * does not: the text covers a few thousand pixels and the ring a thin annulus.
  *
  * No dithering here, deliberately. The scrim ramp IS dithered (it is a smooth
  * gradient over a large area, exactly where RGB565 bands into visible
@@ -288,38 +308,50 @@ inline uint16_t blend565(uint16_t dst, uint16_t src, uint32_t a)
 {
     if (a == 0) return dst;
     if (a >= 256) return src;
-    const uint32_t d = (dst | ((uint32_t)dst << 16)) & 0x07E0F81FU;
-    const uint32_t s = (src | ((uint32_t)src << 16)) & 0x07E0F81FU;
-    const uint32_t o = ((((s - d) * a) >> 8) + d) & 0x07E0F81FU;
-    return (uint16_t)((o >> 16) | o);
+    const uint32_t ia = 256 - a;
+
+    const uint32_t r = ((((src >> 11) & 0x1F) * a) + (((dst >> 11) & 0x1F) * ia)) >> 8;
+    const uint32_t g = ((((src >>  5) & 0x3F) * a) + (((dst >>  5) & 0x3F) * ia)) >> 8;
+    const uint32_t b = ((( src        & 0x1F) * a) + (( dst        & 0x1F) * ia)) >> 8;
+
+    return (uint16_t)((r << 11) | (g << 5) | b);
 }
 
 /* Text colours, from the approved mockup: #f0ece4 title, #b8b2a8 artist. */
 constexpr uint16_t TEXT_COL_TITLE  = ((0xF0 >> 3) << 11) | ((0xEC >> 2) << 5) | (0xE4 >> 3);
 constexpr uint16_t TEXT_COL_ARTIST = ((0xB8 >> 3) << 11) | ((0xB2 >> 2) << 5) | (0xA8 >> 3);
 
-/* Panel row where the artist line starts, so the two colours can be told apart
- * without a second mask. */
-constexpr int TEXT_ARTIST_ROW = VINYL_TEXT_ARTIST_Y;
+/* Mask row where the artist line starts, so the two colours can be told apart
+ * without a second mask. In MASK coordinates, not panel coordinates — see the
+ * colour selection in the text pass. */
+constexpr int TEXT_ARTIST_MASK_ROW = VINYL_TEXT_ARTIST_Y - VINYL_TEXT_Y0;
 
 /* Advance the reveal state machine. Called once per frame from the render task,
  * which is the only thread that touches meta_phase. */
 void meta_tick()
 {
     const int64_t now = esp_timer_get_time();
-    const bool want = meta_want_shown != 0;
 
-    /* A reveal request during the fade-out (or the hold) restarts the dwell
-     * rather than queueing: a track change while the previous name is still up
-     * should show the new name for a full 4 s, not inherit the old timer. */
-    if (want && meta_phase != META_IN && meta_phase != META_HOLD) {
-        meta_phase = META_IN;
-        /* Continue from the current opacity if a fade-out was in flight, so an
-         * interrupted animation does not jump back to fully transparent. */
-        meta_phase_us = now - (int64_t)meta_opa * VINYL_META_IN_MS * 1000 / 256;
-    } else if (want && meta_phase == META_HOLD) {
-        meta_phase_us = now;          /* restart the dwell */
-    } else if (!want && (meta_phase == META_IN || meta_phase == META_HOLD)) {
+    /* Consume the request as an EDGE, not a level.
+     *
+     * This is a request inbox, not a state the UI holds: Vinyl_Record_ShowMeta
+     * posts +1 to reveal or -1 to dismiss, and the tick takes it and clears it.
+     * Reading it as a level meant a reveal (which nothing ever cleared, because
+     * the dwell now lives here rather than in an lv_timer) restarted the hold
+     * on EVERY frame, so the overlay held forever and never faded out. */
+    const int req = meta_want_shown;
+    if (req != 0) meta_want_shown = 0;
+
+    if (req > 0) {
+        if (meta_phase == META_HOLD) {
+            meta_phase_us = now;              /* re-reveal: restart the dwell */
+        } else {
+            meta_phase = META_IN;
+            /* Continue from the current opacity if a fade was in flight, so an
+             * interrupted animation does not jump back to transparent. */
+            meta_phase_us = now - (int64_t)meta_opa * VINYL_META_IN_MS * 1000 / 256;
+        }
+    } else if (req < 0 && (meta_phase == META_IN || meta_phase == META_HOLD)) {
         meta_phase = META_OUT;
         meta_phase_us = now - (int64_t)(256 - meta_opa) * VINYL_META_OUT_MS * 1000 / 256;
     }
@@ -390,17 +422,50 @@ constexpr int SPINDLE_R = VINYL_SPINDLE_HOLE_D / 2;
  * need regenerating on every position update and cost 230 KB to store; the ring
  * is a pure function of radius and angle, so computing it is cheaper than
  * remembering it. */
+/* Inset from the panel edge, NOT flush to it.
+ *
+ * The LVGL arc was flush at r=240 and that was fine, because LVGL antialiased
+ * its own edge. Here the ring is a hard radius test against the same span table
+ * the disc uses, and those spans are built with floorf/ceilf — they deliberately
+ * include the partial pixels straddling the circle boundary so the artwork
+ * reaches the glass. Painting the ring over those partial pixels at full
+ * opacity put a hard discoloured fringe right around the circumference: a
+ * pixel that is only ~20% covered by the disc got 100% of the ring's white.
+ *
+ * Two rows in, the ring sits entirely on pixels that are fully inside the disc,
+ * so every pixel it touches is one it legitimately owns. The stroke is still
+ * flush to the eye — two rows at this diameter is well under a millimetre. */
+constexpr int RING_INSET   = 2;
 constexpr int RING_W       = 6;
-constexpr int RING_R_OUT   = VINYL_RECORD_D / 2;             /* 240, panel edge */
-constexpr int RING_R_IN    = RING_R_OUT - RING_W;            /* 234 */
+constexpr int RING_R_OUT   = VINYL_RECORD_D / 2 - RING_INSET;   /* 238 */
+constexpr int RING_R_IN    = RING_R_OUT - RING_W;               /* 232 */
 constexpr uint32_t RING_OPA_ACT    = 140;   /* elapsed, ~55% */
 constexpr uint32_t RING_OPA_BG     = 23;    /* remaining, ~9% */
 constexpr uint32_t RING_OPA_SHADOW = 97;    /* hairline under both, ~38% */
 
-void draw_ring_band(uint16_t *band, int by, int first, int last)
+/* Elapsed fraction of the track, 0..4096, interpolated to this instant.
+ *
+ * Computed once per frame rather than per band so every band of a frame draws
+ * the same sweep — a per-band value would put a visible step in the arc where
+ * two bands meet. */
+int32_t ring_sweep_now()
 {
-    const int permille = ring_permille;
-    if (permille < 0) return;
+    const uint32_t dur = pos_dur_ms;
+    if (dur == 0) return -1;                    /* nothing playing: hide */
+
+    uint64_t pos = pos_base_ms;
+    if (pos_playing) {
+        const int64_t adv = (esp_timer_get_time() - pos_at_us) / 1000;
+        if (adv > 0) pos += (uint64_t)adv;
+    }
+    if (pos > dur) pos = dur;                   /* clamp at the end of the track */
+
+    return (int32_t)((pos * 4096) / dur);
+}
+
+void draw_ring_band(uint16_t *band, int by, int first, int last, int32_t sweep)
+{
+    if (sweep < 0) return;
 
     const int c = VINYL_RECORD_D / 2;
     const int32_t r2_out = RING_R_OUT * RING_R_OUT;
@@ -408,38 +473,65 @@ void draw_ring_band(uint16_t *band, int by, int first, int last)
     /* One row wider on the inside for the shadow hairline. */
     const int32_t r2_sh  = (RING_R_IN - 1) * (RING_R_IN - 1);
 
-    /* Elapsed sweep in the same units atan2 is compared against below: turns
-     * measured clockwise from 12 o'clock, scaled to 0..4096 to stay integer. */
-    const int32_t sweep = (int32_t)(((int64_t)permille * 4096) / 1000);
-
     for (int y = first; y <= last; y++) {
         const int dy = y - c;
         const int32_t dy2 = dy * dy;
+        /* Cull against the OUTER radius, not the inner one.
+         *
+         * Testing dy2 against the inner radius dropped every row between the
+         * two circles — which is precisely the band that carries the ring at 12
+         * and 6 o'clock, where the arc runs horizontally. The result on the
+         * panel was a ring with its top and bottom shaved flat. */
         if (dy2 > r2_out) continue;
 
         uint16_t *dst = band + (size_t)(y - by) * VINYL_RECORD_D;
-        const int x0 = row_x0[y], x1 = row_x1[y];
 
-        for (int x = x0; x <= x1; x++) {
-            const int dx = x - c;
-            const int32_t r2 = dx * dx + dy2;
-            if (r2 > r2_out || r2 < r2_sh) continue;
+        /* Walk only the annulus, not the whole row.
+         *
+         * A row crosses the ring in at most two runs — left and right of centre
+         * — bounded by the outer and inner circles. Solving for those bounds is
+         * two sqrts per row against 480 per-pixel radius tests, and it is what
+         * keeps this pass off the frame budget: the first version scanned every
+         * pixel in the row and cost ~34 ms/frame.
+         *
+         * Rows nearer the poles than the inner radius cross the ring in ONE
+         * run spanning the full chord, since there is no hole to skip over —
+         * that is the half_sh < 0 case below. */
+        const int half_out = (int)sqrtf((float)(r2_out - dy2));
+        const int half_sh  = (dy2 < r2_sh) ? (int)sqrtf((float)(r2_sh - dy2)) : -1;
 
-            /* Angle as a fraction of a turn, clockwise from 12 o'clock.
-             * atan2f is only called for the few thousand pixels inside the
-             * annulus, not the whole disc. */
-            float ang = atan2f((float)dx, (float)-dy);       /* -pi..pi, 0 = up */
-            if (ang < 0.0f) ang += 6.28318531f;
-            const int32_t turn = (int32_t)(ang * (4096.0f / 6.28318531f));
-
-            uint32_t opa;
-            if (r2 < r2_in) {
-                opa = RING_OPA_SHADOW;                       /* hairline */
-                dst[x] = blend565(dst[x], 0x0000, (opa * 256) >> 8);
-                continue;
+        for (int side = 0; side < 2; side++) {
+            int xa, xb;
+            if (half_sh < 0) {                 /* row passes above/below the hole */
+                if (side == 1) break;
+                xa = c - half_out; xb = c + half_out;
+            } else if (side == 0) {
+                xa = c - half_out; xb = c - half_sh;
+            } else {
+                xa = c + half_sh;  xb = c + half_out;
             }
-            opa = (turn <= sweep) ? RING_OPA_ACT : RING_OPA_BG;
-            dst[x] = blend565(dst[x], 0xFFFF, (opa * 256) >> 8);
+            if (xa < row_x0[y]) xa = row_x0[y];
+            if (xb > row_x1[y]) xb = row_x1[y];
+
+            for (int x = xa; x <= xb; x++) {
+                const int dx = x - c;
+                const int32_t r2 = dx * dx + dy2;
+                if (r2 > r2_out || r2 < r2_sh) continue;
+
+                if (r2 < r2_in) {              /* hairline, no angle needed */
+                    dst[x] = blend565(dst[x], 0x0000, RING_OPA_SHADOW);
+                    continue;
+                }
+
+                /* Angle as a fraction of a turn, clockwise from 12 o'clock.
+                 * Reached only by pixels in the 6 px stroke itself. */
+                float ang = atan2f((float)dx, (float)-dy);   /* -pi..pi, 0 = up */
+                if (ang < 0.0f) ang += 6.28318531f;
+                const int32_t turn = (int32_t)(ang * (4096.0f / 6.28318531f));
+
+                const uint32_t opa = (turn <= sweep) ? RING_OPA_ACT : RING_OPA_BG;
+                dst[x] = blend565(dst[x], 0xFFFF, opa);
+            }
         }
     }
 }
@@ -823,6 +915,10 @@ extern "C" void Vinyl_Record_Draw(float angle_deg)
      * opacity from the bottom. */
     meta_tick();
 
+    /* Same reasoning for the ring: sample the interpolated position once, so
+     * every band draws one consistent sweep and the arc has no step in it. */
+    const int32_t ring_sweep = ring_sweep_now();
+
     const int off = (VINYL_DISPLAY_D - VINYL_RECORD_D) / 2;
     uint16_t *const band = (uint16_t *)band_sprite->getBuffer();
     const uint16_t *const src = (const uint16_t *)src_sprite->getBuffer();
@@ -982,14 +1078,21 @@ extern "C" void Vinyl_Record_Draw(float angle_deg)
              * track change landing mid-band composites one mask or the other,
              * never half of each.
              *
-             * `rise` offsets which mask row lands on which panel row, so the
-             * block travels up as it fades in. Sampling the mask at
-             * (panel_row + rise) moves the glyphs UP the panel as rise falls to
-             * zero, matching the mockup's translateY(18px) -> 0. */
+             * `rise` offsets which mask row lands on which panel row. The
+             * mockup starts the block 18 px BELOW its resting place and moves
+             * it up as it fades in (translateY(18px) -> 0), so the glyphs must
+             * start low and rise.
+             *
+             * Getting this sign right is not obvious, because the offset is
+             * applied to the mask index rather than to the glyph position: to
+             * draw a glyph LOWER on the panel, a given panel row has to sample
+             * a HIGHER row of the mask, so the offset is subtracted. The first
+             * version added it and the text visibly dropped into place instead
+             * of rising. */
             const vinyl_text_mask_t *tm = Vinyl_Text_Get();
             if (tm != nullptr && tm->ready && tm->alpha != nullptr) {
                 for (int y = first; y <= last; y++) {
-                    const int my = y - VINYL_TEXT_Y0 + meta_rise;
+                    const int my = y - VINYL_TEXT_Y0 - meta_rise;
                     if (my < 0 || my >= VINYL_TEXT_H) continue;
 
                     const int mx0 = tm->row_x0[my];
@@ -1003,7 +1106,11 @@ extern "C" void Vinyl_Record_Draw(float angle_deg)
                     int x1 = mx1 < row_x1[y] ? mx1 : row_x1[y];
                     if (x1 < x0) continue;
 
-                    const uint16_t col = (y >= TEXT_ARTIST_ROW)
+                    /* Which line this row belongs to is a property of the MASK,
+                     * not of the panel: during the rise the glyphs are
+                     * displaced, so testing the panel row would move the colour
+                     * boundary across the text as it animates. */
+                    const uint16_t col = (my >= TEXT_ARTIST_MASK_ROW)
                                        ? TEXT_COL_ARTIST : TEXT_COL_TITLE;
                     const uint8_t *mrow = tm->alpha + (size_t)my * VINYL_TEXT_W;
                     uint16_t *dst = band + (size_t)(y - by) * VINYL_RECORD_D;
@@ -1026,8 +1133,8 @@ extern "C" void Vinyl_Record_Draw(float angle_deg)
          * radius band per pixel, and the arc's extent is one angle comparison.
          * That costs less than storing and reading a 480x480 mask would, and it
          * updates for free when the value changes. */
-        if (ring_permille >= 0) {
-            draw_ring_band(band, by, first, last);
+        if (ring_sweep >= 0) {
+            draw_ring_band(band, by, first, last, ring_sweep);
         }
 
 
@@ -1079,10 +1186,13 @@ extern "C" bool Vinyl_Record_HasArt(void)
 
 extern "C" void Vinyl_Record_ShowMeta(bool shown)
 {
-    /* Just a request. The render task owns the phase and the timing, so this
-     * cannot race the animation — the worst case is the change is seen one
-     * frame later, which is 29 ms and invisible. */
-    meta_want_shown = shown ? 1 : 0;
+    /* Post a request; the render task consumes it and clears it.
+     *
+     * +1/-1 rather than a boolean flag, because the render task owns the phase
+     * and the dwell. A level would have to be cleared by whoever set it, and
+     * nothing does — the hold expires inside the state machine, not in the UI —
+     * so a stuck 1 pinned the overlay open permanently. */
+    meta_want_shown = shown ? 1 : -1;
 }
 
 extern "C" bool Vinyl_Record_MetaVisible(void)
@@ -1090,10 +1200,29 @@ extern "C" bool Vinyl_Record_MetaVisible(void)
     return meta_phase != META_OFF;
 }
 
-extern "C" void Vinyl_Record_SetProgress(int permille)
+extern "C" void Vinyl_Record_SetPosition(uint32_t position_ms, uint32_t duration_ms)
 {
-    if (permille > 1000) permille = 1000;
-    ring_permille = permille;
+    /* Re-anchor. The render task interpolates forward from here, so the ring
+     * tracks the PC's idea of the position exactly at every update and sweeps
+     * smoothly in between rather than waiting a second to jump. */
+    pos_base_ms = position_ms;
+    pos_dur_ms  = duration_ms;
+    pos_at_us   = esp_timer_get_time();
+}
+
+extern "C" void Vinyl_Record_SetPlaying(bool playing)
+{
+    /* Re-anchor on the transition too, otherwise the time spent paused is
+     * counted as elapsed the moment playback resumes. */
+    if ((pos_playing != 0) != playing) {
+        const int64_t now = esp_timer_get_time();
+        if (pos_playing) {                 /* pausing: bank what has elapsed */
+            const int64_t adv = (now - pos_at_us) / 1000;
+            pos_base_ms = (uint32_t)(pos_base_ms + (adv > 0 ? adv : 0));
+        }
+        pos_at_us = now;
+    }
+    pos_playing = playing ? 1 : 0;
 }
 
 /* Dump a coarse ASCII rendering of the disc to the console.

@@ -2,7 +2,18 @@ CONFIG_LV_MEM_CUSTOM=y
 CONFIG_LV_MEMCPY_MEMSET_STD=y
 CONFIG_LV_USE_USER_DATA=y
 CONFIG_LV_USE_CHART=y
-CONFIG_LV_USE_PERF_MONITOR=y
+# LVGL's FPS overlay: OFF.
+#
+# It aligns bottom-right by default and drew a small opaque panel at
+# (409,438)-(479,479) about three times a second — directly on the disc's rim.
+# With the record compositing the whole frame that patch is a second writer,
+# and it showed on the panel as a discoloured arc around the circumference that
+# looked exactly like a rendering bug in the progress ring. It also kept the
+# LVGL flush path alive after every widget had been removed.
+#
+# The record has its own telemetry (FPS and per-stage times, logged only when a
+# frame misses budget), which measures the renderer that actually draws.
+# CONFIG_LV_USE_PERF_MONITOR is not set
 
 CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y
 CONFIG_PARTITION_TABLE_CUSTOM=y

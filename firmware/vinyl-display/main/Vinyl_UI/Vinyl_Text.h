@@ -3,6 +3,7 @@
 #include <stdint.h>
 #include <stdbool.h>
 #include "lvgl.h"
+#include "Vinyl_Record.h"       /* VINYL_META_RISE_PX sizes the mask window */
 
 #ifdef __cplusplus
 extern "C" {
@@ -54,9 +55,18 @@ extern "C" {
 #define VINYL_TEXT_ARTIST_H  22
 
 /* One contiguous mask spanning both bands, so the composite is a single
- * row-indexed lookup. 368..421 inclusive = 54 rows. 480 x 54 = ~26 KB. */
-#define VINYL_TEXT_Y0       VINYL_TEXT_TITLE_Y
-#define VINYL_TEXT_H        ((VINYL_TEXT_ARTIST_Y + VINYL_TEXT_ARTIST_H) - VINYL_TEXT_TITLE_Y)
+ * row-indexed lookup.
+ *
+ * The window extends VINYL_META_RISE_PX past the glyph rows at each end. The
+ * reveal animates by offsetting the mask index (see the text pass in
+ * Vinyl_Record_Draw), so at full rise a panel row samples up to 18 rows away —
+ * without the margin the top of the title would be clipped for the first
+ * ~380 ms of every reveal, which reads as the text growing rather than moving.
+ *
+ * 350..439 = 90 rows. 480 x 90 = ~42 KB per buffer, 84 KB for the pair. */
+#define VINYL_TEXT_Y0       (VINYL_TEXT_TITLE_Y - VINYL_META_RISE_PX)
+#define VINYL_TEXT_H        ((VINYL_TEXT_ARTIST_Y + VINYL_TEXT_ARTIST_H \
+                              + VINYL_META_RISE_PX) - VINYL_TEXT_Y0)
 
 /* Per-row horizontal extent of non-zero mask pixels.
  *

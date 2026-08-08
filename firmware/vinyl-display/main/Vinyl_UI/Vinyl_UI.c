@@ -169,7 +169,12 @@ static void bake_timer_cb(lv_timer_t *t)
     if (bake_y >= VINYL_ART_D) {
         lv_timer_del(bake_timer);
         bake_timer = NULL;
-        lv_obj_invalidate(art_canvas);
+        /* No lv_obj_invalidate here. The canvas is a SOURCE buffer that is
+         * never shown — the record draws the disc — and invalidating it still
+         * made LVGL repaint that screen region and flush it, measured at
+         * 42 spans / ~370 us every time the art changed. With no visible
+         * widgets left, the only thing those flushes could do is stamp pixels
+         * over the record's artwork. */
         /* Treated art is final — hand it to the LovyanGFX record, which does
          * the rotation live.
          *
@@ -516,6 +521,11 @@ void Vinyl_UI_SetPlaying(bool playing)
      * advancing — the record halts exactly where it is, and resuming continues
      * from there with no snap back to zero. */
     spin_running = playing;
+
+    /* The ring interpolates its position between updates, so it needs the same
+     * flag: without it a pause would keep sweeping the arc forward off the wall
+     * clock while the track sat still. */
+    Vinyl_Record_SetPlaying(playing);
 }
 
 bool Vinyl_UI_IsPlaying(void)
@@ -528,22 +538,18 @@ void Vinyl_UI_SetPosition(uint32_t position_ms, uint32_t duration_ms)
     last_track.position_ms = position_ms;
     last_track.duration_ms = duration_ms;
 
-    if (duration_ms == 0) {
-        Vinyl_Record_SetProgress(0);
-        return;
-    }
-    if (position_ms > duration_ms) position_ms = duration_ms;
-
-    /* 64-bit intermediate: position_ms * 1000 overflows uint32 past ~72 minutes. */
-    const uint32_t permille = (uint32_t)(((uint64_t)position_ms * 1000) / duration_ms);
-
-    /* Straight to the record. No change-detection needed any more: this is a
-     * single int store that the compositor reads once per frame, not a widget
-     * invalidation. The old lv_arc_set_value forced a full 480x480 redraw and a
-     * flush that contended with the record through the panel mutex — frame
-     * times swung 21 -> 43 ms while the render stages stayed flat — which is
-     * why the value had to be diffed before writing it. */
-    Vinyl_Record_SetProgress((int)permille);
+    /* Straight to the record, un-reduced.
+     *
+     * Handing over the raw position rather than a permille is what lets the
+     * record interpolate: SMTC reports about once a second, and a ring redrawn
+     * only on those reports ticks in visible steps instead of sweeping. The
+     * record advances it off esp_timer between updates and re-anchors here.
+     *
+     * No change-detection either. This is three stores the compositor reads
+     * once per frame, not a widget invalidation — the old lv_arc_set_value
+     * forced a full 480x480 redraw and a flush that contended with the record
+     * through the panel mutex, which is why the value had to be diffed first. */
+    Vinyl_Record_SetPosition(position_ms, duration_ms);
 }
 
 void Vinyl_UI_SetTrack(const vinyl_track_t *track)

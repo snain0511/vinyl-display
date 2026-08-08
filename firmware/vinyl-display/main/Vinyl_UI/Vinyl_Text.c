@@ -49,15 +49,34 @@ bool Vinyl_Text_Init(void)
 {
     const size_t bytes = (size_t)VINYL_TEXT_W * VINYL_TEXT_H;
 
-    /* Internal SRAM: this is read on every composited frame while the overlay
-     * is up, and PSRAM reads there would contend with the record's own source
-     * reads on the same bus — the exact contention that cost this project
-     * ~11 FPS when the art source moved out of internal RAM.
+    /* Internal SRAM if it fits, but NOT at the expense of the art source.
      *
-     * 26 KB each, 52 KB for the pair. Falls back to PSRAM rather than failing:
-     * slower, still correct, and better than an overlay that cannot draw. */
+     * This is read on every composited frame while the overlay is up, so
+     * internal is worth having — PSRAM reads here contend with the record's
+     * source reads on the same bus, which is the contention that cost ~11 FPS
+     * when the art source itself moved out of internal RAM.
+     *
+     * But the budget is tight and the priorities are known: esp_wifi_init needs
+     * ~110 KB internal and aborts below it (measured twice), and the 115 KB art
+     * source is the single biggest win in the whole render path. Two mask
+     * buffers are ~84 KB, which does not fit alongside both. So the masks ask
+     * for internal only while a healthy reserve remains and fall back to PSRAM
+     * otherwise — a mask in PSRAM costs a few hundred microseconds a frame; a
+     * source in PSRAM costs ~16 ms, and WiFi not starting costs everything.
+     *
+     * Init order matters: this runs after Vinyl_Record_Init (which has already
+     * taken the source) and before LVGL_Init and WiFi, so what is free here is
+     * genuinely spare. */
+    const size_t INTERNAL_RESERVE = 120 * 1024;
+
     for (int i = 0; i < 2; i++) {
-        mask_px[i] = heap_caps_malloc(bytes, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+        const size_t internal_total =
+            heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+
+        mask_px[i] = NULL;
+        if (internal_total > bytes + INTERNAL_RESERVE) {
+            mask_px[i] = heap_caps_malloc(bytes, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+        }
         if (mask_px[i] == NULL) {
             mask_px[i] = heap_caps_malloc(bytes, MALLOC_CAP_SPIRAM);
             if (mask_px[i] == NULL) {
@@ -68,7 +87,8 @@ bool Vinyl_Text_Init(void)
                 }
                 return false;
             }
-            ESP_LOGW(TEXT_TAG, "text mask %d in PSRAM (fallback)", i);
+            ESP_LOGW(TEXT_TAG, "text mask %d in PSRAM (%u B internal free)",
+                     i, (unsigned)internal_total);
         }
         memset(mask_px[i], 0, bytes);
         masks[i].alpha = mask_px[i];

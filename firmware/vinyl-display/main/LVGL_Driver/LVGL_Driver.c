@@ -45,8 +45,6 @@ void example_lvgl_flush_cb(lv_disp_drv_t *drv, const lv_area_t *area, lv_color_t
      * Serialised against the record render task on core 1: both copy into the
      * same framebuffer, and interleaved writes tear. */
     if (Vinyl_Panel_Lock(portMAX_DELAY)) {
-        const int64_t t0 = esp_timer_get_time();
-        int spans = 0;
         const int w = offsetx2 - offsetx1 + 1;
         for (int y = offsety1; y <= offsety2; y++) {
             lv_color_t *row = color_map + (size_t)(y - offsety1) * w;
@@ -61,25 +59,9 @@ void example_lvgl_flush_cb(lv_disp_drv_t *drv, const lv_area_t *area, lv_color_t
                                           offsetx1 + start, y,
                                           offsetx1 + x, y + 1,
                                           row + start);
-                spans++;
             }
         }
         Vinyl_Panel_Unlock();
-
-        /* How expensive did the span-splitting actually get? One call per
-         * horizontal run per row could be hundreds of DMA setups per flush. */
-        const uint32_t us = (uint32_t)(esp_timer_get_time() - t0);
-        static uint32_t worst_us, worst_spans;
-        static int64_t report_at;
-        if (us > worst_us) { worst_us = us; worst_spans = spans; }
-        const int64_t now = esp_timer_get_time();
-        if (now - report_at > 3000000) {
-            report_at = now;
-            ESP_LOGW(LVGL_TAG, "flush: %ux%u area, %d spans, %u us (worst %u us / %u spans)",
-                     (unsigned)w, (unsigned)(offsety2 - offsety1 + 1),
-                     spans, (unsigned)us, (unsigned)worst_us, (unsigned)worst_spans);
-            worst_us = 0; worst_spans = 0;
-        }
     }
     lv_disp_flush_ready(drv);
 }

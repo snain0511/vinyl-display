@@ -150,13 +150,23 @@ void Vinyl_Record_ShowMeta(bool shown);
  * fading out. The UI uses this to decide whether a tap dismisses or reveals. */
 bool Vinyl_Record_MetaVisible(void);
 
-/* Progress ring, 0..1000 permille, drawn by the record for the same
- * single-ownership reason as the text. Negative hides it.
+/* Progress ring, drawn by the record for the same single-ownership reason as
+ * the text. As an LVGL arc it had the identical race and only looked correct
+ * because it sat where the record's push did not reach.
  *
- * As an LVGL arc this had the identical race with the record and only looked
- * correct because it happened to sit where the record's push did not reach —
- * which stops being true the moment the disc is drawn full-bleed. */
-void Vinyl_Record_SetProgress(int permille);
+ * Takes the raw position rather than a permille, so the record can INTERPOLATE
+ * between updates. SMTC position arrives about once a second, and stepping the
+ * ring on each arrival makes it visibly tick rather than sweep. The record
+ * advances the position off esp_timer while playing and re-syncs whenever a
+ * real update lands, so the motion is continuous at the frame rate and still
+ * anchored to what the PC actually reports.
+ *
+ * `duration_ms == 0` (nothing playing / unknown length) hides the ring. */
+void Vinyl_Record_SetPosition(uint32_t position_ms, uint32_t duration_ms);
+
+/* Whether the position should keep advancing between updates. The ring freezes
+ * when paused rather than drifting past where the track actually is. */
+void Vinyl_Record_SetPlaying(bool playing);
 
 /* Print a coarse ASCII luminance map of the composed disc, plus the scrim
  * curve, to the console. Not called by anything — wire it to a timer or a
