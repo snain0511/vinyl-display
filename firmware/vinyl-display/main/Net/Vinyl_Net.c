@@ -138,6 +138,14 @@ static void handle_text_frame(const char *payload)
     if (cJSON_IsNumber(v = cJSON_GetObjectItemCaseSensitive(root, "duration_ms"))) {
         staged_track.duration_ms = (uint32_t)v->valuedouble; changed = true;
     }
+    /* Log every metadata frame as received, before anything downstream can
+     * reinterpret it. The ring bug needs to be attributable to either the wire
+     * or the firmware, and this is the only place the raw values exist. */
+    ESP_LOGW(NET_TAG, "rx: pos=%lu dur=%lu title='%.24s'",
+             (unsigned long)staged_track.position_ms,
+             (unsigned long)staged_track.duration_ms,
+             staged_track.title);
+
     if (cJSON_IsBool(v = cJSON_GetObjectItemCaseSensitive(root, "playing"))) {
         staged_track.playing = cJSON_IsTrue(v); changed = true;
     }

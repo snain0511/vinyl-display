@@ -1,33 +1,47 @@
-﻿Send art at native source size; add on-panel ring diagnostics
+﻿Find and fix the ring jumping: the helper was fighting its own extrapolation
 
-Art quality: the resample chain was the problem, not the pixel count.
+Diagnostics first, because the fault was not reproducible on demand and the
+serial log did not carry enough to attribute it. Every position update now logs
+the incoming value, what the ring had already interpolated to, the delta, the
+age of the anchor and the decision taken; Vinyl_Net logs each metadata frame as
+received, before anything downstream can reinterpret it.
 
-End to end the artwork was resampled four times and dithered twice: host
-600->480 with a Bayer dither, wire 450 KB, device box-filter 480->216 - which
-AVERAGES the host dither pattern, turning carefully placed noise into mud -
-then a second dither during the vignette bake, then a 216->480 nearest upscale
-every frame.
+That found it in one run:
 
-The helper now resamples once, from the 600 px original straight to
-VINYL_RECORD_SRC_D, and dithers once at that final resolution. The firmware
-copies it to the record with no intermediate canvas, no round mask (the record
-already clips per row from its span table) and no downsample. Payload drops
-450 KB -> 91 KB, which is also most of the track-change latency.
+  rx: pos=126860
+  rx: pos=131764        <- +5s
+  rx: pos=185955        <- +54s in one second
+  pos: in=185955 proj=132945 d=53010 SNAP
 
-Ring diagnostics: on the panel, because that is where the bug is.
+The helper was sending the jumps; the firmware was correctly following them.
 
-The remaining progress-ring fault cannot be caught from the serial log. By the
-time a wrong arc is visible the explaining line has scrolled away, and the
-quantity that actually matters - what the ring is DRAWING versus what the PC
-last reported - exists only as the difference between two numbers that were
-never printed together.
+Cause: the freeze-extrapolation added for browser sessions was firing on
+sessions that were not frozen. Its window was 700 ms, but SMTC here updates
+about once a second, so a healthy session was declared frozen in the ordinary
+gap between two good updates. While extrapolating, lastRawMs stayed pinned at
+the value the freeze began from while the estimate ran ahead in real time, so
+every genuine update arrived far from what was being broadcast and the
+difference went out as one discontinuous leap. Window is 3 s now, longer than
+the real update interval, and a genuine SMTC movement clears the freeze state
+rather than only re-timestamping it.
 
-A vertical swipe now toggles an overlay showing the interpolated position
-(white), the last reported position (amber), the duration and the age of that
-report. Divergence between white and amber means the interpolation is at fault;
-the two agreeing while the arc looks wrong means the helper is sending bad data.
-That distinction is the entire point.
+Firmware side, two more:
 
-Drawn by the compositor with a 3x5 bitmap font rather than by LVGL: a debug
-overlay that reintroduced a second writer to the framebuffer would be its own
-bug, and the thing being observed is the compositor.
+- The snap threshold was symmetric at +/-500 ms. SMTC does not deliver a clean
+  ramp: during a track change it repeats a stale position for two or three
+  updates while real time advances, then jumps to catch up, so nearly every
+  update crossed the threshold and each snap is a visible discontinuity. Now
+  asymmetric - 2 s forward, 3 s back - because a report behind the estimate is
+  the stutter case and worth absorbing, while a report ahead of it is what a
+  real seek looks like.
+
+- Corrections inside the threshold now glide instead of being discarded, so the
+  estimate actually converges rather than sitting a fixed distance off for the
+  whole track. The anchor timestamp has to move with the base when it does:
+  pos_base_ms is the position AT pos_at_us, and adjusting one without the other
+  re-derives the same projection. That bug made the estimate advance ~340 ms per
+  250 ms tick and re-snap in a sawtooth every fourth update.
+
+Also: only a TITLE change resets the ring now, not any metadata change. An
+artist string arriving differently - which happens when SMTC swaps between
+Artist and AlbumArtist - was being treated as a new track.

@@ -1550,6 +1550,15 @@ extern "C" bool Vinyl_Record_MetaVisible(void)
     return meta_phase != META_OFF;
 }
 
+/* Every position update, with enough context to reconstruct what happened.
+ *
+ * The panel overlay says WHAT the ring is showing; this says WHY. Each line
+ * carries the incoming values, what the ring had already interpolated to, and
+ * the decision taken — so a jump can be traced to either a bad input or a wrong
+ * re-anchor without reproducing it. Rate-limited to one line per update, and
+ * updates are ~1 Hz, so it does not flood the console.
+ *
+ * Printed unconditionally while this bug is open. */
 extern "C" void Vinyl_Record_SetPosition(uint32_t position_ms, uint32_t duration_ms)
 {
     const int64_t now = esp_timer_get_time();
@@ -1574,6 +1583,9 @@ extern "C" void Vinyl_Record_SetPosition(uint32_t position_ms, uint32_t duration
      * it could sit wildly ahead or behind after a skip. Vinyl_UI calls
      * Vinyl_Record_ResetPosition on the actual title/artist change. */
     if (duration_ms != pos_dur_ms) {
+        ESP_LOGW(REC_TAG, "pos: DUR %lu->%lu, base=%lu play=%d  [re-anchor]",
+                 (unsigned long)pos_dur_ms, (unsigned long)duration_ms,
+                 (unsigned long)position_ms, pos_playing);
         pos_base_ms = position_ms;
         pos_dur_ms  = duration_ms;
         pos_at_us   = now;
@@ -1586,9 +1598,48 @@ extern "C" void Vinyl_Record_SetPosition(uint32_t position_ms, uint32_t duration
         if (adv > 0) projected += (uint32_t)adv;
     }
 
+    /* Asymmetric, and much wider than it looks like it should be.
+     *
+     * SMTC does not deliver a clean 1 Hz ramp. Measured on hardware during a
+     * track change it repeats a stale position for two or three updates while
+     * real time advances, then jumps forward to catch up — so a symmetric
+     * +/-500 ms window snapped on nearly every update, and each snap is a
+     * visible discontinuity in the arc. That was the "randomly jumping" ring.
+     *
+     * Backwards (the report is behind the estimate) is the stutter case and is
+     * absorbed generously: the estimate is almost certainly closer to the truth
+     * than a value SMTC has already repeated twice. Forwards is treated more
+     * tightly, because a report ahead of the estimate is what a real seek looks
+     * like and that genuinely should move the ring.
+     *
+     * A seek backwards past 3 s still snaps, which is what the user would
+     * expect from dragging the scrubber. */
     const int32_t delta = (int32_t)position_ms - (int32_t)projected;
-    if (delta > 500 || delta < -500) {
+    const bool snap = (delta > 2000 || delta < -3000);
+
+    ESP_LOGW(REC_TAG, "pos: in=%lu proj=%lu d=%ld age=%lums play=%d %s",
+             (unsigned long)position_ms, (unsigned long)projected,
+             (long)delta, (unsigned long)((now - pos_at_us) / 1000),
+             pos_playing, snap ? "SNAP" : "keep");
+
+    if (snap) {
         pos_base_ms = position_ms;
+        pos_at_us   = now;
+    } else if (delta != 0) {
+        /* Glide the residual instead of ignoring it.
+         *
+         * Absorbing a disagreement entirely means the estimate never converges
+         * on the truth, so the ring would sit a fixed distance from it for the
+         * whole track. Feeding a quarter of the error back each update pulls it
+         * into agreement over a few updates, slowly enough that the motion
+         * stays continuous.
+         *
+         * The anchor time has to move with the base, or the correction is
+         * immediately undone: pos_base_ms is the position AT pos_at_us, so
+         * adjusting one without the other just re-derives the same projection.
+         * Getting that wrong made the estimate advance ~340 ms per 250 ms tick
+         * and re-snap in a sawtooth every fourth update. */
+        pos_base_ms = (uint32_t)((int32_t)projected + delta / 4);
         pos_at_us   = now;
     }
 }
@@ -1607,6 +1658,9 @@ extern "C" void Vinyl_Record_ResetPosition(uint32_t position_ms, uint32_t durati
 {
     /* Unconditional. A track change is a discontinuity, not a correction, so
      * none of SetPosition's drift-absorbing logic applies. */
+    ESP_LOGW(REC_TAG, "pos: RESET to %lu / %lu (was %lu / %lu)",
+             (unsigned long)position_ms, (unsigned long)duration_ms,
+             (unsigned long)pos_base_ms, (unsigned long)pos_dur_ms);
     pos_base_ms = position_ms;
     pos_dur_ms  = duration_ms;
     pos_at_us   = esp_timer_get_time();
@@ -1623,6 +1677,8 @@ extern "C" void Vinyl_Record_SetPlaying(bool playing)
             pos_base_ms = (uint32_t)(pos_base_ms + (adv > 0 ? adv : 0));
         }
         pos_at_us = now;
+        ESP_LOGW(REC_TAG, "pos: play=%d, base now %lu",
+                 playing, (unsigned long)pos_base_ms);
     }
     pos_playing = playing ? 1 : 0;
 }

@@ -569,8 +569,10 @@ void Vinyl_UI_SetTrack(const vinyl_track_t *track)
     if (track == NULL) return;
 
     bool changed = false;
+    bool title_changed = false;
 
     if (strncmp(track->title, last_track.title, sizeof(last_track.title)) != 0) {
+        title_changed = true;
         strncpy(last_track.title, track->title, sizeof(last_track.title) - 1);
         last_track.title[sizeof(last_track.title) - 1] = '\0';
         changed = true;
@@ -598,7 +600,14 @@ void Vinyl_UI_SetTrack(const vinyl_track_t *track)
      * the duration changes. Two tracks of the same length therefore left the
      * ring interpolating from the PREVIOUS track's anchor, stranding it far
      * ahead of or behind the new song. */
-    if (changed) {
+    /* Only a TITLE change, not any metadata change.
+     *
+     * Keying this off `changed` meant an artist string arriving slightly
+     * differently — which happens on heartbeat frames and when SMTC swaps
+     * between Artist and AlbumArtist — was treated as a new track and slammed
+     * the ring back to whatever position that frame carried. That is a second,
+     * independent source of the ring jumping mid-song. */
+    if (title_changed) {
         Vinyl_Record_ResetPosition(track->position_ms, track->duration_ms);
     }
 

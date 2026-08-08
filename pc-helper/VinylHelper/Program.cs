@@ -323,12 +323,34 @@ internal static class Program
             }
             else if (Math.Abs(position.TotalMilliseconds - lastRawMs) > 250)
             {
-                lastRawMs = position.TotalMilliseconds;   // SMTC moved: trust it
+                // SMTC moved on its own, so it is NOT frozen and the estimate is
+                // not wanted. Re-anchor to the reported value.
+                //
+                // This is where the ring's random jumping came from. While
+                // extrapolating, lastRawMs stayed pinned at the value the freeze
+                // started from while the estimate ran ahead of it in real time.
+                // Every genuine SMTC update then arrived hundreds or thousands
+                // of ms away from the number being broadcast, and the difference
+                // was sent to the display as a single discontinuous leap — the
+                // firmware log caught one of 53 seconds.
+                //
+                // Clearing positionFrozen here is what stops the estimate and
+                // the truth from diverging in the first place.
+                lastRawMs = position.TotalMilliseconds;
                 lastRawAt = now;
                 positionFrozen = false;
             }
-            else if (playing && (now - lastRawAt) > TimeSpan.FromMilliseconds(700))
+            else if (playing && (now - lastRawAt) > TimeSpan.FromSeconds(3))
             {
+                // 3 s, not 700 ms.
+                //
+                // The window has to be longer than the interval between real
+                // SMTC updates, or a session that reports once a second gets
+                // misread as frozen in the gap between two perfectly good
+                // updates — and then the extrapolation fights the next one.
+                // Measured on this machine, YouTube Music in Brave updates
+                // about once a second, so 700 ms was inside the normal gap and
+                // declared a freeze on a healthy session every time.
                 // 700 ms of "Playing" without movement. Real playback crosses
                 // 250 ms well inside that, and the shorter window matters: until
                 // it fires the ring sits at the stale position, so a long delay
