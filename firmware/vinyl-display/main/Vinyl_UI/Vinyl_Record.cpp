@@ -1,4 +1,4 @@
-/* Live anti-aliased record rotation via LovyanGFX (M5GFX distribution).
+﻿/* Live anti-aliased record rotation via LovyanGFX (M5GFX distribution).
  *
  * Replaces both LVGL's canvas rotation and the pre-rendered frame cache:
  *
@@ -19,7 +19,7 @@
  * Waveshare's proven SPI init sequence still runs (see ST7701S.c), and this
  * file attaches to the already-configured esp_lcd panel handle for drawing.
  *
- * ── Why this file owns the disc pixels ──────────────────────────────────────
+ * â”€â”€ Why this file owns the disc pixels â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
  * The record is opaque and covers the whole disc, so it would erase any LVGL
  * widget drawn underneath it 60 times a second. Rather than fight over z-order,
  * everything that sits ON the disc (the spindle) is composited into the sprite
@@ -47,13 +47,13 @@ extern "C" esp_lcd_panel_handle_t panel_handle;   /* from ST7701S.c */
 namespace {
 
 /* Source sprite: the treated album art, square, kept in PSRAM. Rotation reads
- * from here every frame — LovyanGFX's inner loop handles the sampling. */
+ * from here every frame â€” LovyanGFX's inner loop handles the sampling. */
 lgfx::LGFX_Sprite *src_sprite = nullptr;
 
 /* Destination band: a horizontal slice of the disc, in INTERNAL SRAM.
  *
  * The obvious design is one full 480x480 destination sprite, but at RGB565
- * that is 450 KB and only PSRAM can hold it — and then every frame walks it
+ * that is 450 KB and only PSRAM can hold it â€” and then every frame walks it
  * three times (clear, rotate, push) across the slow bus. Measured on hardware
  * that came to 12 ms + 20 ms + 20 ms, i.e. ~15 FPS, with all three stages
  * bus-bound rather than CPU-bound.
@@ -84,7 +84,7 @@ uint16_t *pending_art = nullptr;      /* freshly baked, waiting to mix in */
 bool      xfade_active = false;
 int64_t   xfade_start_us = 0;
 
-/* ── Metadata overlay state ─────────────────────────────────────────────────
+/* â”€â”€ Metadata overlay state â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
  *
  * The reveal is a state machine clocked by the render task off esp_timer, not
  * an lv_anim. Two reasons, both structural:
@@ -95,7 +95,7 @@ int64_t   xfade_start_us = 0;
  *     can only approximate it.
  *   - lv_anim advances inside lv_timer_handler, which competes with the art
  *     bake and the WebSocket for core 0. Running the ramp off the wall clock
- *     here means the fade holds its timing regardless of LVGL's load — the same
+ *     here means the fade holds its timing regardless of LVGL's load â€” the same
  *     reasoning that already puts the rotation angle on esp_timer. */
 enum MetaPhase { META_OFF, META_IN, META_HOLD, META_OUT };
 
@@ -105,7 +105,7 @@ int64_t           meta_phase_us = 0;     /* when the current phase began */
 int               meta_opa = 0;          /* 0..256, published for the dump */
 int               meta_rise = VINYL_META_RISE_PX;
 
-/* ── Progress ring position ─────────────────────────────────────────────────
+/* â”€â”€ Progress ring position â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
  *
  * Held as the last reported position plus the wall-clock time it was reported,
  * rather than as a permille, so the ring can be interpolated forward between
@@ -114,7 +114,7 @@ int               meta_rise = VINYL_META_RISE_PX;
  *
  * Written from the LVGL thread, read from the render task. The two int32s and
  * the int64 are read in one place and used together, so a torn read across an
- * update would at worst show one frame at the previous position — invisible,
+ * update would at worst show one frame at the previous position â€” invisible,
  * and self-correcting on the next frame. */
 volatile uint32_t pos_base_ms = 0;      /* last reported position */
 volatile uint32_t pos_dur_ms  = 0;      /* 0 = hide the ring */
@@ -126,7 +126,7 @@ volatile int      pos_playing = 0;      /* advance only while playing */
  * approved with. */
 uint16_t scrim_keep[VINYL_SCRIM_H];
 
-/* ── Vignette ───────────────────────────────────────────────────────────────
+/* â”€â”€ Vignette â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
  *
  * A per-radius KEEP factor baked into the source artwork once per track (see
  * Vinyl_Record_SetArt). That is valid only because the vignette is radially
@@ -135,7 +135,7 @@ uint16_t scrim_keep[VINYL_SCRIM_H];
  * radius at every angle.
  *
  * It was applied per frame at first, which was correct but cost ~16 ms over
- * ~180k pixels — most of the budget between 16 FPS and 40. Baking moves that
+ * ~180k pixels â€” most of the budget between 16 FPS and 40. Baking moves that
  * cost to a track change, where it hides behind the art crossfade.
  *
  * Indexed by r SQUARED, not by r. Indexing by radius needs a sqrt per pixel;
@@ -145,7 +145,7 @@ uint16_t scrim_keep[VINYL_SCRIM_H];
  * non-linear in r, which costs nothing: it is built once from the smootherstep
  * curve below.
  *
- * The step is a POWER OF TWO so the index is a shift — a divide here measured
+ * The step is a POWER OF TWO so the index is a shift â€” a divide here measured
  * ~34 ms/frame on its own. r2 grows fastest at the rim, which is exactly where
  * the ramp lives and the only place the curve is not flat, so even a coarse
  * step in r2 is fine radial resolution where it matters. */
@@ -162,8 +162,8 @@ constexpr uint32_t VIG_ONE = 4096;
 
 /* The approved curve, taken verbatim from the signed-off mockup.
  *
- * Expressed the way the mockup expresses it — as a DARKENING amount v out of
- * 255, subtracted from full brightness — rather than as a keep fraction, so
+ * Expressed the way the mockup expresses it â€” as a DARKENING amount v out of
+ * 255, subtracted from full brightness â€” rather than as a keep fraction, so
  * the two can be compared line by line:
  *
  *     v = 46                              for d <= 150
@@ -183,7 +183,7 @@ constexpr uint32_t VIG_ONE = 4096;
  *     shaping. The perceptual-space easing was my addition and it moved the
  *     whole falloff inward.
  *
- * The rim lands at v = 235, i.e. 8% keep — not the 4% the firmware had. */
+ * The rim lands at v = 235, i.e. 8% keep â€” not the 4% the firmware had. */
 constexpr float VIG_FLAT_R    = 150.0f;   /* dead flat inside this radius */
 constexpr float VIG_RAMP_LEN  =  90.0f;   /* 150 -> 240, the panel edge */
 constexpr float VIG_V_CENTRE  =  46.0f;   /* darkening at the centre, /255 */
@@ -194,7 +194,7 @@ constexpr float VIG_V_RIM     = 235.0f;   /* darkening at the rim,    /255 */
 
 /* 8x8 Bayer, scaled to the fractional bits the blend carries.
  *
- * Not optional. A smooth RGB565 ramp quantises into visible concentric rings —
+ * Not optional. A smooth RGB565 ramp quantises into visible concentric rings â€”
  * this project already fought that battle in the LVGL bake, and the same
  * physics apply here. The keep factor is carried with 8 fractional bits and
  * the threshold participates in the single quantisation back to 5/6 bits, so
@@ -222,7 +222,7 @@ void build_scrim()
      *     rgba(0,0,0,.16) 72%,
      *     rgba(0,0,0,0)   100%)
      *
-     * Five explicit stops with linear interpolation between them — NOT a
+     * Five explicit stops with linear interpolation between them â€” NOT a
      * smootherstep, and no gamma shaping. Those were my substitutions and they
      * are what made the shadow sit wrong: the hand-tuned stops fall away much
      * faster near the bottom and hold a long, very faint tail toward the top,
@@ -266,7 +266,7 @@ void build_vignette()
     for (int i = 0; i < VIG_LEN; i++) {
         /* Index is r2>>shift, so recover r once here rather than per pixel. */
         const float r = sqrtf((float)(i << VIG_R2_SHIFT));
-        /* The mockup's curve, verbatim — see the constants above. Darkening is
+        /* The mockup's curve, verbatim â€” see the constants above. Darkening is
          * carried as v/255 exactly as the mockup writes it, so this reads the
          * same as the reference implementation. */
         float v = VIG_V_CENTRE;
@@ -285,14 +285,14 @@ void build_vignette()
 
 }
 
-/* ── Bilinear rotation sampler ──────────────────────────────────────────────
+/* â”€â”€ Bilinear rotation sampler â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
  *
  * Replaces LGFX's pushRotateZoom for the disc itself. That call is
  * nearest-neighbour: at rest, angle 0 maps source pixels onto the destination
  * on an exact 2x grid so every output pixel is a real source pixel, but the
  * moment the disc turns, sample points land at fractional positions and get
  * snapped to whichever source pixel is closest. Edges break up and fine detail
- * crawls — the artwork looks sharp when still and noticeably coarser when
+ * crawls â€” the artwork looks sharp when still and noticeably coarser when
  * spinning, which is exactly the reported symptom.
  *
  * LGFX's own AA variant fixes that but costs 162 ms/frame: it blends every
@@ -303,7 +303,7 @@ void build_vignette()
  * This does the interpolation directly in RGB565 instead, so there is no format
  * conversion at all. Per destination pixel: four source loads, three lerps on
  * packed channels, one store. The source coordinate is stepped incrementally in
- * 16.16 fixed point — one add per axis per pixel — rather than recomputed from
+ * 16.16 fixed point â€” one add per axis per pixel â€” rather than recomputed from
  * sin/cos, so the per-pixel arithmetic is adds, shifts and a handful of
  * multiplies.
  *
@@ -324,7 +324,7 @@ inline uint16_t lerp565(uint16_t a, uint16_t b, uint32_t f)
  *
  * Per channel, unpacked. The obvious optimisation here is the packed
  * (dst | dst << 16) & 0x07E0F81F trick that lerps all three channels in one
- * multiply — DO NOT reintroduce it in the form `((s - d) * a >> 8) + d`. That
+ * multiply â€” DO NOT reintroduce it in the form `((s - d) * a >> 8) + d`. That
  * expression underflows: when a channel of `src` is darker than the same
  * channel of `dst`, the subtraction borrows across the channel boundaries
  * inside the packed word and corrupts its neighbours. On hardware it rendered
@@ -357,7 +357,7 @@ constexpr uint16_t TEXT_COL_TITLE  = ((0xF0 >> 3) << 11) | ((0xEC >> 2) << 5) | 
 constexpr uint16_t TEXT_COL_ARTIST = ((0xB8 >> 3) << 11) | ((0xB2 >> 2) << 5) | (0xA8 >> 3);
 
 /* Mask row where the artist line starts, so the two colours can be told apart
- * without a second mask. In MASK coordinates, not panel coordinates — see the
+ * without a second mask. In MASK coordinates, not panel coordinates â€” see the
  * colour selection in the text pass. */
 constexpr int TEXT_ARTIST_MASK_ROW = VINYL_TEXT_ARTIST_Y - VINYL_TEXT_Y0;
 
@@ -446,14 +446,14 @@ int16_t row_x1[VINYL_RECORD_D];   /* inclusive */
  * composited once per frame but never needs its own push region. */
 constexpr int SPINDLE_R = VINYL_SPINDLE_HOLE_D / 2;
 
-/* ── Progress ring ──────────────────────────────────────────────────────────
+/* â”€â”€ Progress ring â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
  *
  * Geometry matches what the LVGL arc drew: 6 px wide, flush to the panel edge,
- * starting at 12 o'clock and sweeping clockwise. Two arcs in one pass — a faint
+ * starting at 12 o'clock and sweeping clockwise. Two arcs in one pass â€” a faint
  * full circle for the track's total length and a brighter one for the elapsed
  * part, plus a dark hairline underneath so white stays legible on pale covers.
  *
- * Drawn analytically per row. The alternative — an A8 mask like the text — would
+ * Drawn analytically per row. The alternative â€” an A8 mask like the text â€” would
  * need regenerating on every position update and cost 230 KB to store; the ring
  * is a pure function of radius and angle, so computing it is cheaper than
  * remembering it. */
@@ -461,7 +461,7 @@ constexpr int SPINDLE_R = VINYL_SPINDLE_HOLE_D / 2;
  *
  * The LVGL arc was flush at r=240 and that was fine, because LVGL antialiased
  * its own edge. Here the ring is a hard radius test against the same span table
- * the disc uses, and those spans are built with floorf/ceilf — they deliberately
+ * the disc uses, and those spans are built with floorf/ceilf â€” they deliberately
  * include the partial pixels straddling the circle boundary so the artwork
  * reaches the glass. Painting the ring over those partial pixels at full
  * opacity put a hard discoloured fringe right around the circumference: a
@@ -469,7 +469,7 @@ constexpr int SPINDLE_R = VINYL_SPINDLE_HOLE_D / 2;
  *
  * Two rows in, the ring sits entirely on pixels that are fully inside the disc,
  * so every pixel it touches is one it legitimately owns. The stroke is still
- * flush to the eye — two rows at this diameter is well under a millimetre. */
+ * flush to the eye â€” two rows at this diameter is well under a millimetre. */
 constexpr int RING_INSET   = 2;
 constexpr int RING_W       = 6;
 constexpr int RING_R_OUT   = VINYL_RECORD_D / 2 - RING_INSET;   /* 238 */
@@ -481,7 +481,7 @@ constexpr uint32_t RING_OPA_SHADOW = 97;    /* hairline under both, ~38% */
 /* Elapsed fraction of the track, 0..4096, interpolated to this instant.
  *
  * Computed once per frame rather than per band so every band of a frame draws
- * the same sweep — a per-band value would put a visible step in the arc where
+ * the same sweep â€” a per-band value would put a visible step in the arc where
  * two bands meet. */
 int32_t ring_sweep_now()
 {
@@ -529,7 +529,7 @@ void draw_ring_band(uint16_t *band, int by, int first, int last, int32_t sweep)
         /* Cull against the OUTER radius, not the inner one.
          *
          * Testing dy2 against the inner radius dropped every row between the
-         * two circles — which is precisely the band that carries the ring at 12
+         * two circles â€” which is precisely the band that carries the ring at 12
          * and 6 o'clock, where the arc runs horizontally. The result on the
          * panel was a ring with its top and bottom shaved flat. */
         if (dy2 > r2_out_f2) continue;
@@ -538,14 +538,14 @@ void draw_ring_band(uint16_t *band, int by, int first, int last, int32_t sweep)
 
         /* Walk only the annulus, not the whole row.
          *
-         * A row crosses the ring in at most two runs — left and right of centre
-         * — bounded by the outer and inner circles. Solving for those bounds is
+         * A row crosses the ring in at most two runs â€” left and right of centre
+         * â€” bounded by the outer and inner circles. Solving for those bounds is
          * two sqrts per row against 480 per-pixel radius tests, and it is what
          * keeps this pass off the frame budget: the first version scanned every
          * pixel in the row and cost ~34 ms/frame.
          *
          * Rows nearer the poles than the inner radius cross the ring in ONE
-         * run spanning the full chord, since there is no hole to skip over —
+         * run spanning the full chord, since there is no hole to skip over â€”
          * that is the half_sh < 0 case below. */
         const int half_out = (int)sqrtf((float)(r2_out_f2 - dy2)) + 1;
         const int half_sh  = (dy2 < r2_sh_f2)
@@ -574,7 +574,7 @@ void draw_ring_band(uint16_t *band, int by, int first, int last, int32_t sweep)
                  * A pixel is either in or out of the annulus if the edge is a
                  * radius comparison, so the boundary can only land on whole
                  * pixels. On a 6 px stroke that quantisation is coarse enough
-                 * to read as flat facets — the ring looked like it was built
+                 * to read as flat facets â€” the ring looked like it was built
                  * out of rectangles, worst on the inner edge where the
                  * curvature is highest.
                  *
@@ -604,7 +604,7 @@ void draw_ring_band(uint16_t *band, int by, int first, int last, int32_t sweep)
                      * own just under the stroke.
                      *
                      * Only reachable from the feather branch above, which means
-                     * this is already a boundary pixel — the sqrt here runs on
+                     * this is already a boundary pixel â€” the sqrt here runs on
                      * the same handful of pixels, not on the whole annulus. */
                     int scov = (int)((sqrtf((float)r2) - (RING_R_IN - 1.0f)) * 256.0f);
                     if (scov > 256) scov = 256;
@@ -618,7 +618,7 @@ void draw_ring_band(uint16_t *band, int by, int first, int last, int32_t sweep)
                 /* Which side of the sweep line this pixel falls on.
                  *
                  * This was atan2f per pixel, which is far too expensive to run
-                 * over the whole annulus every frame — the ring was a large part
+                 * over the whole annulus every frame â€” the ring was a large part
                  * of a stage that measured 22 ms. It is not needed: the sweep
                  * boundary is a single ray from the centre, so the question
                  * "is this pixel before or after it" is a 2D cross product
@@ -662,7 +662,7 @@ void build_spans()
     }
 }
 
-/* ── Ring diagnostics ───────────────────────────────────────────────────────
+/* â”€â”€ Ring diagnostics â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
  *
  * A 3x5 digit font, drawn by the compositor into the band like everything else.
  * Deliberately not LVGL: the whole point is to observe the render path without
@@ -806,7 +806,7 @@ void rotate_band_bilinear(uint16_t *dst, const uint16_t *src,
              * a negative value wraps to a huge unsigned and fails the test.
              *
              * Writes black rather than skipping. Skipping leaves whatever the
-             * band buffer held — the band is reused every frame, so those rows
+             * band buffer held â€” the band is reused every frame, so those rows
              * still carry the PREVIOUS frame's pixels at a different rotation
              * angle, which showed on the panel as a ragged smear around the
              * disc edge that read like the vignette had come back. The caller
@@ -829,7 +829,7 @@ void rotate_band_bilinear(uint16_t *dst, const uint16_t *src,
              *
              * Full bilinear over the whole disc measured 68-78 ms/frame against
              * ~18 for nearest, and moving the source into internal SRAM barely
-             * dented it (76 -> 68) — so the cost is the arithmetic, roughly
+             * dented it (76 -> 68) â€” so the cost is the arithmetic, roughly
              * 180k pixels x (4 loads + 3 lerps), not the memory. That rules out
              * interpolating everything.
              *
@@ -859,12 +859,12 @@ extern "C" bool Vinyl_Record_Init(void)
 {
     if (ready) return true;
 
-    /* 16-bit sprites to match the panel's RGB565 framebuffer — anything else
+    /* 16-bit sprites to match the panel's RGB565 framebuffer â€” anything else
      * would cost a conversion on every push.
      *
      * The source goes in INTERNAL SRAM if it will fit. The rotation reads this
-     * buffer in a scattered, angle-dependent pattern — nothing like the linear
-     * walk the cache handles well — so leaving it in PSRAM made the rotate
+     * buffer in a scattered, angle-dependent pattern â€” nothing like the linear
+     * walk the cache handles well â€” so leaving it in PSRAM made the rotate
      * stage ~16 ms of almost pure stall. At 240 px square it is 115 KB, which
      * internal RAM can just afford alongside LVGL's draw buffers and the band.
      * Falls back to PSRAM rather than failing: slower, but it still runs. */
@@ -875,7 +875,7 @@ extern "C" bool Vinyl_Record_Init(void)
     /* Leave headroom for the band, which must also come out of internal RAM
      * and is the one allocation this renderer cannot do without. Asking for
      * the source first and unconditionally would take the space the band needs
-     * and fail the whole init — measured exactly that on hardware at a 40-row
+     * and fail the whole init â€” measured exactly that on hardware at a 40-row
      * band. Init runs before LVGL_Init precisely so this check sees an
      * unfragmented heap. */
     const size_t src_bytes  = (size_t)VINYL_RECORD_SRC_D * VINYL_RECORD_SRC_D * 2;
@@ -889,12 +889,12 @@ extern "C" bool Vinyl_Record_Init(void)
      * and it is a lot: LVGL's two draw buffers (~29 KB), the WebSocket server,
      * and above all WiFi, whose esp_wifi_init allocates RX buffers from
      * internal RAM only. Twice now an over-eager source sprite has starved it
-     * and boot-looped the board — at 53 KB left it failed with "Expected to
+     * and boot-looped the board â€” at 53 KB left it failed with "Expected to
      * init 10 rx buffer, actual is 8", and at 19 KB it aborted outright.
      *
      * 112 KB: WiFi's own init measured ~100 KB, and LVGL's draw buffers no
      * longer come out of internal RAM at all (they were moved to PSRAM
-     * precisely so the source sprite could have this space — see
+     * precisely so the source sprite could have this space â€” see
      * LVGL_Driver.c). WiFi is the entire data path, so it wins every time: the
      * source sprite goes to PSRAM unless taking it internal still leaves this
      * much behind.
@@ -906,7 +906,7 @@ extern "C" bool Vinyl_Record_Init(void)
      * WiFi's own init measured ~100 KB and the failures were seen at 53 KB and
      * 19 KB left, so 112 still carries a real margin. The 8 KB matters because
      * the budget lands exactly on the boundary: 221 KB free, 86 KB source,
-     * 15 KB band leaves precisely 120 — so a 120 KB reserve rejected the source
+     * 15 KB band leaves precisely 120 â€” so a 120 KB reserve rejected the source
      * by a single byte and silently sent it to PSRAM, where the bilinear
      * sampler's four reads per pixel cost 78 ms/frame instead of ~20. */
     /* 104 KB.
@@ -933,7 +933,7 @@ extern "C" bool Vinyl_Record_Init(void)
         heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
 
     /* The band is allocated AFTER this, out of the same pool, so it must be
-     * subtracted — but it is also counted inside INTERNAL_RESERVE's headroom
+     * subtracted â€” but it is also counted inside INTERNAL_RESERVE's headroom
      * below, and double-counting it is what kept pushing the source to PSRAM by
      * a few KB at a time. Subtract it once. */
     if (internal_free < src_bytes ||
@@ -948,7 +948,7 @@ extern "C" bool Vinyl_Record_Init(void)
         src_sprite->setPsram(true);
     }
     if (!src_sprite->createSprite(VINYL_RECORD_SRC_D, VINYL_RECORD_SRC_D)) {
-        if (src_internal) {                 /* internal attempt failed — retry PSRAM */
+        if (src_internal) {                 /* internal attempt failed â€” retry PSRAM */
             src_internal = false;
             src_sprite->setPsram(true);
         }
@@ -965,7 +965,7 @@ extern "C" bool Vinyl_Record_Init(void)
              src_internal ? "internal SRAM" : "PSRAM (fallback)",
              (unsigned)internal_total, (unsigned)internal_free);
 
-    /* Band buffer in internal SRAM — setPsram(false) is the whole point.
+    /* Band buffer in internal SRAM â€” setPsram(false) is the whole point.
      *
      * The band is the one buffer that MUST stay internal. It is written
      * scattered (the rotation lands wherever the inverse transform points) and
@@ -1015,7 +1015,7 @@ extern "C" bool Vinyl_Record_Init(void)
 
     /* Paint the whole panel black once. Per-frame pushes only cover the disc's
      * rows, so the corners outside the circle are written here and never
-     * again — they are black for the life of the program. */
+     * again â€” they are black for the life of the program. */
     {
         const size_t row_bytes = (size_t)VINYL_DISPLAY_D * 2;
         uint16_t *blank = (uint16_t *)heap_caps_malloc(row_bytes,
@@ -1053,7 +1053,7 @@ extern "C" void Vinyl_Record_SetArt(const uint16_t *rgb565)
      * would work for any other overlay.
      *
      * Doing it here rather than per frame removes an entire ~16 ms pass over
-     * ~180k pixels from the render loop — the difference between ~16 FPS and
+     * ~180k pixels from the render loop â€” the difference between ~16 FPS and
      * clearing 40. The cost moves to a track change, where a few ms is
      * invisible behind the art crossfade.
      *
@@ -1063,13 +1063,6 @@ extern "C" void Vinyl_Record_SetArt(const uint16_t *rgb565)
      * Baked into `pending_art`, NOT the live source: the render task is reading
      * that buffer from the other core right now, and writing it here would tear
      * the disc mid-frame. The render loop mixes it in over the next few frames. */
-    if (vig_keep == nullptr) {
-        src_sprite->pushImage(0, 0, VINYL_RECORD_SRC_D, VINYL_RECORD_SRC_D,
-                              rgb565);
-        has_art = true;
-        return;
-    }
-
     if (pending_art == nullptr) {
         pending_art = (uint16_t *)heap_caps_malloc(
             (size_t)VINYL_RECORD_SRC_D * VINYL_RECORD_SRC_D * 2,
@@ -1082,90 +1075,28 @@ extern "C" void Vinyl_Record_SetArt(const uint16_t *rgb565)
             return;
         }
     }
-    uint16_t *dst = pending_art;
-
-    const int    sc    = VINYL_RECORD_SRC_D / 2;
-    /* disc r2 per source r2: (RECORD_D/SRC_D)^2, in 16.16 */
-    const int32_t r2_scale =
-        (int32_t)(((int64_t)VINYL_RECORD_D * VINYL_RECORD_D << 16) /
-                  ((int64_t)VINYL_RECORD_SRC_D * VINYL_RECORD_SRC_D));
-
-    /* Supersample the falloff inside each source pixel.
+    /* Straight copy. The vignette is baked by the PC helper now.
      *
-     * The source is upscaled ~2.5x to reach the disc, so one source pixel
-     * covers a 2.5 px span on screen. Evaluating the curve once at the pixel
-     * centre bakes a staircase that the upscale then magnifies — visible as
-     * soft concentric steps in the ramp, which is precisely the artifact this
-     * pipeline exists to avoid.
+     * This used to supersample the falloff curve 4x4 per pixel over the whole
+     * source and dither the result - ~46k pixels x 16 float evaluations, on
+     * the same 240 MHz core that is already the render bottleneck, every track
+     * change. Worse than the cost: the art arriving here is ALREADY RGB565 and
+     * already dithered by the helper, so re-quantising it a second time threw
+     * away detail the helper had been careful to preserve.
      *
-     * Averaging the keep factor over a 4x4 grid inside the pixel evaluates the
-     * curve at finer-than-disc resolution, so what gets baked is the mean
-     * brightness over the area the pixel will actually occupy. This is a bake,
-     * not a per-frame cost — 16 samples per pixel is affordable exactly once
-     * per track.
+     * The helper does it in 64-bit float on full-precision RGB before its own
+     * single dither, where it is exact and free. See VignetteKeep in
+     * Program.cs; the curve and the 4x4 supersampling are identical, so the
+     * result on the panel is the same treatment computed better.
      *
-     * Offsets are at quarter-pixel steps, in 16.16 relative to the centre. */
-    constexpr int SS = 4;                       /* 4x4 samples per pixel */
-    constexpr int32_t SS_ONE = 1 << 16;
-
-    for (int y = 0; y < VINYL_RECORD_SRC_D; y++) {
-        const uint8_t *bayer_row = bayer8[y & 7];
-        const uint16_t *s = rgb565 + (size_t)y * VINYL_RECORD_SRC_D;
-        uint16_t *d = dst + (size_t)y * VINYL_RECORD_SRC_D;
-
-        for (int x = 0; x < VINYL_RECORD_SRC_D; x++) {
-            const uint16_t p = s[x];
-
-            /* Cheap reject: if the whole pixel is deep in the flat centre,
-             * skip the 16 samples. Uses the pixel's far corner, so it only
-             * fires where every sample would have returned VIG_ONE. */
-            const int fdx = (x > sc ? x + 1 - sc : sc - x);
-            const int fdy = (y > sc ? y + 1 - sc : sc - y);
-            const int32_t far_r2 =
-                (int32_t)(((int64_t)(fdx * fdx + fdy * fdy) * r2_scale) >> 16);
-            if ((far_r2 >> VIG_R2_SHIFT) < VIG_LEN &&
-                vig_keep[far_r2 >> VIG_R2_SHIFT] == VIG_ONE) {
-                d[x] = p;
-                continue;
-            }
-
-            uint32_t k_sum = 0;
-            for (int sy = 0; sy < SS; sy++) {
-                /* Sample centres: -3/8, -1/8, +1/8, +3/8 of a pixel. */
-                const int32_t oy = ((2 * sy + 1) * SS_ONE) / (2 * SS) - SS_ONE / 2;
-                const int32_t dy_fp = ((int32_t)(y - sc) << 16) + oy;
-                const int64_t dy2_fp = ((int64_t)dy_fp * dy_fp) >> 16;
-
-                for (int sx = 0; sx < SS; sx++) {
-                    const int32_t ox = ((2 * sx + 1) * SS_ONE) / (2 * SS) - SS_ONE / 2;
-                    const int32_t dx_fp = ((int32_t)(x - sc) << 16) + ox;
-                    const int64_t dx2_fp = ((int64_t)dx_fp * dx_fp) >> 16;
-
-                    const int32_t r2_s = (int32_t)((dx2_fp + dy2_fp) >> 16);
-                    const int32_t disc_r2 =
-                        (int32_t)(((int64_t)r2_s * r2_scale) >> 16);
-                    int idx = disc_r2 >> VIG_R2_SHIFT;
-                    if (idx >= VIG_LEN) idx = VIG_LEN - 1;
-                    k_sum += vig_keep[idx];
-                }
-            }
-            const uint32_t k = k_sum / (SS * SS);
-
-            if (k >= VIG_ONE) { d[x] = p; continue; }
-
-            const uint32_t th = bayer_row[x & 7];
-            uint32_t r = (((p >> 11) & 0x1F) * k + (th << 6)) >> 12;
-            uint32_t g = (((p >>  5) & 0x3F) * k + (th << 6)) >> 12;
-            uint32_t b = (( p        & 0x1F) * k + (th << 6)) >> 12;
-            if (r > 31) r = 31;
-            if (g > 63) g = 63;
-            if (b > 31) b = 31;
-            d[x] = (uint16_t)((r << 11) | (g << 5) | b);
-        }
-    }
+     * Copied into pending_art rather than the live source because the render
+     * task is reading that buffer from the other core right now, and writing
+     * it here would tear the disc mid-frame. */
+    memcpy(pending_art, rgb565,
+           (size_t)VINYL_RECORD_SRC_D * VINYL_RECORD_SRC_D * 2);
 
     /* Hand it to the render loop. If the very first art is arriving there is
-     * nothing to fade from, so take it immediately — fading up from a black
+     * nothing to fade from, so take it immediately â€” fading up from a black
      * disc looks like a fault, not a transition. */
     if (!has_art) {
         memcpy(src_sprite->getBuffer(), pending_art,
@@ -1180,7 +1111,7 @@ extern "C" void Vinyl_Record_SetArt(const uint16_t *rgb565)
 /* Advance the track-change crossfade by one frame.
  *
  * Called from the render loop, so it is naturally serialised with the reads of
- * the source buffer — no lock needed, and no tearing, which a bulk overwrite
+ * the source buffer â€” no lock needed, and no tearing, which a bulk overwrite
  * from the LVGL thread would have caused every track change.
  *
  * Mixes the whole source each call: at 192 px that is 36k pixels of two loads,
@@ -1218,7 +1149,7 @@ static void xfade_step()
 }
 
 /* Stage timings, us, averaged by the caller's report. Kept so the cost of the
- * clear, the rotate and the panel push can be told apart — the first hardware
+ * clear, the rotate and the panel push can be told apart â€” the first hardware
  * measurement of this path was 228 ms/frame and guessing which stage owned it
  * would have been wasted effort. */
 extern "C" uint32_t vinyl_rec_us_clear;
@@ -1261,7 +1192,7 @@ extern "C" void Vinyl_Record_Draw(float angle_deg)
      * C. What was worth keeping from that attempt is the vignette, which runs
      * as a separate pass below.
      *
-     * The AA variant is still avoided — it blends every pixel through
+     * The AA variant is still avoided â€” it blends every pixel through
      * argb8888 and measured 189 ms/frame, 8x slower, for a difference nobody
      * can see on a disc that is turning. */
     /* The zoom factor lives in rotate_band_bilinear now, folded into the
@@ -1278,7 +1209,7 @@ extern "C" void Vinyl_Record_Draw(float angle_deg)
         const int band_h = (by + VINYL_BAND_H <= y_limit)
                          ? VINYL_BAND_H : (y_limit - by);
 
-        /* Skip bands entirely outside the inscribed circle — the top and bottom
+        /* Skip bands entirely outside the inscribed circle â€” the top and bottom
          * caps of the bounding box are always black and were painted once at
          * init. */
         int first = -1, last = -1;
@@ -1306,7 +1237,7 @@ extern "C" void Vinyl_Record_Draw(float angle_deg)
          * The interesting part is WHY, because two plausible explanations were
          * ruled out by measurement:
          *   - Not PSRAM bandwidth. Moving the source into internal SRAM took it
-         *     from 76 to 68.7 ms — almost nothing.
+         *     from 76 to 68.7 ms â€” almost nothing.
          *   - Not the interpolation arithmetic. Skipping the lerps for samples
          *     that land near a texel centre (about half of them) changed
          *     nothing at all.
@@ -1330,7 +1261,7 @@ extern "C" void Vinyl_Record_Draw(float angle_deg)
         const int64_t t_rot = esp_timer_get_time();
 
         /* Spindle hole. The vignette is already baked into the source by
-         * Vinyl_Record_SetArt — that works because it is radially symmetric
+         * Vinyl_Record_SetArt â€” that works because it is radially symmetric
          * about the same centre the record turns about, so a source pixel keeps
          * its radius under rotation. Applying it per frame instead measured
          * ~16 ms over ~180k pixels, most of the budget between 16 and 40 FPS.
@@ -1351,7 +1282,7 @@ extern "C" void Vinyl_Record_Draw(float angle_deg)
             for (int x = sa; x <= sb; x++) dst[x] = 0;
         }
 
-        /* ── The overlay: scrim, then text, in that order ───────────────────
+        /* â”€â”€ The overlay: scrim, then text, in that order â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
          *
          * Both are composited into the band BEFORE it is pushed, so what
          * reaches the panel is already the finished image. This is the whole
@@ -1359,7 +1290,7 @@ extern "C" void Vinyl_Record_Draw(float angle_deg)
          * the text cannot be erased by the disc underneath it and needs no
          * arbitration with LVGL at all.
          *
-         * Scrim first because the text sits ON it — the shadow is what makes
+         * Scrim first because the text sits ON it â€” the shadow is what makes
          * the words legible over bright artwork, so it has to be applied to the
          * artwork before the glyphs are laid over the result.
          *
@@ -1370,7 +1301,7 @@ extern "C" void Vinyl_Record_Draw(float angle_deg)
         if (opa > 0) {
             /* Scrim: a per-row darkening ramp, dithered.
              *
-             * Dithering is not optional on a gradient this large — a smooth
+             * Dithering is not optional on a gradient this large â€” a smooth
              * RGB565 ramp quantises into visible concentric bands, which this
              * project has already fought twice (the vignette bake and LVGL's
              * own lv_color_mix). The Bayer threshold participates in the single
@@ -1381,7 +1312,7 @@ extern "C" void Vinyl_Record_Draw(float angle_deg)
                 if (from_bottom >= VINYL_SCRIM_H) continue;
 
                 /* The strip is always its full height; `opa` is an OPACITY, not
-                 * an extent. The mockup fades `.meta` in as one block — the
+                 * an extent. The mockup fades `.meta` in as one block â€” the
                  * scrim never grows or slides, it appears with the text. */
                 const uint32_t base = scrim_keep[from_bottom];
                 const uint32_t k_row =
@@ -1399,7 +1330,7 @@ extern "C" void Vinyl_Record_Draw(float angle_deg)
                  * the worst way: where the vignette had already darkened a
                  * pixel, k_vig is small, so k_row/k_vig came out GREATER than
                  * 1 and the scrim BRIGHTENED the bottom of the disc. The frame
-                 * dump showed it plainly — the scrim band was the lightest
+                 * dump showed it plainly â€” the scrim band was the lightest
                  * part of the picture.
                  *
                  * Compounding is fine here and is what the approved design did:
@@ -1493,7 +1424,7 @@ extern "C" void Vinyl_Record_Draw(float angle_deg)
         /* Push straight away rather than accumulating a whole frame: the panel
          * DMA for this band overlaps the CPU rotating the next one.
          *
-         * Serialised against LVGL's flush — both write the same single
+         * Serialised against LVGL's flush â€” both write the same single
          * framebuffer from different cores, and interleaved writes tear.
          *
          * The lock is taken per band, not per frame, deliberately: holding it
@@ -1540,7 +1471,7 @@ extern "C" void Vinyl_Record_ShowMeta(bool shown)
      *
      * +1/-1 rather than a boolean flag, because the render task owns the phase
      * and the dwell. A level would have to be cleared by whoever set it, and
-     * nothing does — the hold expires inside the state machine, not in the UI —
+     * nothing does â€” the hold expires inside the state machine, not in the UI â€”
      * so a stuck 1 pinned the overlay open permanently. */
     meta_want_shown = shown ? 1 : -1;
 }
@@ -1554,7 +1485,7 @@ extern "C" bool Vinyl_Record_MetaVisible(void)
  *
  * The panel overlay says WHAT the ring is showing; this says WHY. Each line
  * carries the incoming values, what the ring had already interpolated to, and
- * the decision taken — so a jump can be traced to either a bad input or a wrong
+ * the decision taken â€” so a jump can be traced to either a bad input or a wrong
  * re-anchor without reproducing it. Rate-limited to one line per update, and
  * updates are ~1 Hz, so it does not flood the console.
  *
@@ -1568,7 +1499,7 @@ extern "C" void Vinyl_Record_SetPosition(uint32_t position_ms, uint32_t duration
      *
      * The helper heartbeats about once a second whether or not the position
      * moved. Re-anchoring on every one of those snapped the ring back to the
-     * reported value each time — and since the helper may itself be
+     * reported value each time â€” and since the helper may itself be
      * extrapolating a frozen SMTC position, the two estimates drift apart
      * between beats and the correction is visible as a jump.
      *
@@ -1577,7 +1508,7 @@ extern "C" void Vinyl_Record_SetPosition(uint32_t position_ms, uint32_t duration
      * session that started reporting properly) and is worth the snap. Half a
      * second is under a pixel of arc on a 480 px ring. */
     /* A changed duration means a different track, so take the position as
-     * given. This is NOT sufficient on its own to catch a track change —
+     * given. This is NOT sufficient on its own to catch a track change â€”
      * two songs of the same length leave the duration identical and the ring
      * then kept interpolating from the previous track's anchor, which is why
      * it could sit wildly ahead or behind after a skip. Vinyl_UI calls
@@ -1602,7 +1533,7 @@ extern "C" void Vinyl_Record_SetPosition(uint32_t position_ms, uint32_t duration
      *
      * SMTC does not deliver a clean 1 Hz ramp. Measured on hardware during a
      * track change it repeats a stale position for two or three updates while
-     * real time advances, then jumps forward to catch up — so a symmetric
+     * real time advances, then jumps forward to catch up â€” so a symmetric
      * +/-500 ms window snapped on nearly every update, and each snap is a
      * visible discontinuity in the arc. That was the "randomly jumping" ring.
      *
@@ -1685,7 +1616,7 @@ extern "C" void Vinyl_Record_SetPlaying(bool playing)
 
 /* Dump a coarse ASCII rendering of the disc to the console.
  *
- * Debugging this by photograph has cost several wrong diagnoses — the panel is
+ * Debugging this by photograph has cost several wrong diagnoses â€” the panel is
  * the only source of truth and it was not visible from here. This samples the
  * composed band as it is drawn and prints a luminance map, which is enough to
  * see a seam, a black slab, or a scrim that is crushing the rim, without
@@ -1752,7 +1683,7 @@ extern "C" void Vinyl_Record_DumpFrame(void)
                 lum = (((p >> 11) & 0x1F) * 2 + ((p >> 5) & 0x3F) + (p & 0x1F) * 2) / 4;
             }
             /* The source already carries the vignette, so only the scrim is
-             * applied here — same straight multiply as the draw loop, scaled by
+             * applied here â€” same straight multiply as the draw loop, scaled by
              * the block's current opacity. */
             const int from_bottom = VINYL_RECORD_D - 1 - y;
             if (from_bottom < VINYL_SCRIM_H && meta_opa > 0) {

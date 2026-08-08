@@ -1,30 +1,27 @@
-﻿Album art: stop skipping the good cover, and stop aliasing it on the way down
+﻿Move the vignette bake to the PC, where the pixels already are
 
-Two independent causes of "some album art looks fine, some looks pixelated",
-both on the host.
+The display was doing work the host is strictly better at, and paying for it
+twice.
 
-GoodThumbSide was 400. Any SMTC thumbnail at or above that skipped the iTunes
-lookup entirely on the theory that it already cleared the 480 px disc - but the
-art is resampled to VINYL_RECORD_SRC_D (216) and then upscaled ~2.2x by the
-rotation, so merely clearing the disc diameter is not the test. Tracks whose
-thumbnail happened to land at 400-500 px took that path and came out visibly
-softer than tracks that missed the threshold and got the real cover. That is
-exactly the "some fine, some bad" split.
+Vinyl_Record_SetArt supersampled the vignette falloff 4x4 per pixel across the
+whole source and dithered the result - roughly 46k pixels times 16 float
+evaluations, on the same 240 MHz core that is the render bottleneck, on every
+track change. That is the visible stall behind a cover swap.
 
-It is 640 now, above what iTunes returns, so the online cover effectively always
-wins. The thumbnail's job is to be the instant first frame, not the final image.
+The quality cost was worse than the time cost. Art reaching the device is
+ALREADY RGB565 and already dithered by the helper, so baking a vignette into it
+meant multiplying quantised values and then re-quantising them - a second
+8->5/6 bit drop applied to data that had one dither's worth of noise in it
+already. Detail the helper had been careful to preserve was being thrown away
+in the last step.
 
-The resize chain aliased. ToRgb565Disc halved ONCE and then made a single
-bicubic jump to the target - from 1200 that is a 2.8x step, and GDI+ bicubic
-samples a small fixed neighbourhood, so most source pixels are simply not read.
-Fine detail turns to speckle, which on the panel reads as low resolution. Now it
-halves repeatedly until within 2x of the target, where a bicubic kernel does
-cover the whole source area and each step is a true average.
+The helper now applies the same curve, with the same 4x4 supersampling, in
+64-bit float on full-precision RGB, BEFORE its single dither. Identical
+treatment, computed where it is exact and free. The device does a memcpy.
 
-With that in place the iTunes fetch goes back up to 1200x1200 (it had been
-dropped to 600 on the reasoning that 600 oversamples a 480 px disc - true, but
-the target is the 216 px source, and more input detail survives the halving
-chain). The wire payload to the display is unchanged either way.
+The supersampling is not optional and is worth keeping in both places for the
+same reason: the source is upscaled ~2.2x by the rotation, so evaluating the
+falloff once per pixel bakes a staircase the upscale magnifies into visible
+concentric steps.
 
-Verified on hardware: "cover 1200x1200 from iTunes -> 216px source", against an
-SMTC thumbnail of 120x120 for the same track.
+29-31 FPS, up from 27-28, and one fewer quantisation in the whole path.

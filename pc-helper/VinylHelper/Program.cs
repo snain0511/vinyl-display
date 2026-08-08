@@ -831,6 +831,66 @@ internal static class Program
         return transparent >= 3;
     }
 
+    /// <summary>
+    /// Radial vignette keep-factor for a source pixel, 0..1.
+    ///
+    /// Verbatim from the signed-off mockup, which expresses it as a DARKENING
+    /// amount v out of 255 rather than as a keep fraction:
+    ///
+    ///     v = 46                          for d &lt;= 150
+    ///     t = min(1, (d - 150) / 90)
+    ///     s = t*t*(3 - 2*t)               smoothstep
+    ///     v = 46 + s * (235 - 46)         for d &gt; 150
+    ///     keep = 1 - v/255
+    ///
+    /// d is in DISC pixels (0..240), so a source pixel's radius has to be
+    /// scaled up by the ratio the rotation will upscale it by. This is valid
+    /// only because the vignette is radially symmetric about the same centre
+    /// the record turns about: a source pixel keeps its radius under rotation,
+    /// so a radial function baked here lands at the same screen radius at every
+    /// angle.
+    ///
+    /// Supersampled 4x4 within the pixel. The source is upscaled ~2.2x, so
+    /// evaluating the curve once at the pixel centre bakes a staircase that the
+    /// upscale then magnifies into visible concentric steps. Averaging over the
+    /// area the pixel will actually occupy is what removes them - the ESP32 did
+    /// this too, at 16 float samples per pixel on the render core; here it is
+    /// free.
+    /// </summary>
+    private const double DiscD = 480.0;          // VINYL_RECORD_D
+    private const double VigFlatR = 150.0;
+    private const double VigRampLen = 90.0;
+    private const double VigVCentre = 46.0;
+    private const double VigVRim = 235.0;
+
+    private static double VignetteKeep(int px, int py)
+    {
+        // Source -> disc pixel scale, and the centre in source coordinates.
+        const double scale = DiscD / ArtSize;
+        const double c = ArtSize / 2.0;
+
+        var sum = 0.0;
+        for (var sy = 0; sy < 4; sy++)
+        {
+            var dy = (py + (sy + 0.5) / 4.0 - c) * scale;
+            for (var sx = 0; sx < 4; sx++)
+            {
+                var dx = (px + (sx + 0.5) / 4.0 - c) * scale;
+                var d = Math.Sqrt(dx * dx + dy * dy);
+
+                var v = VigVCentre;
+                if (d > VigFlatR)
+                {
+                    var t = Math.Min(1.0, (d - VigFlatR) / VigRampLen);
+                    var s = t * t * (3.0 - 2.0 * t);
+                    v = VigVCentre + s * (VigVRim - VigVCentre);
+                }
+                sum += 1.0 - v / 255.0;
+            }
+        }
+        return sum / 16.0;
+    }
+
     private static byte[] ToRgb565Disc(Bitmap source)
     {
         // Repeated halving down to within 2x of the target, then one final
@@ -924,17 +984,37 @@ internal static class Program
                 for (var x = 0; x < ArtSize; x++)
                 {
                     // GDI+ 24bpp is BGR in memory.
-                    var b = rowBuf[x * 3 + 0];
-                    var g8 = rowBuf[x * 3 + 1];
-                    var r = rowBuf[x * 3 + 2];
+                    var b = (double)rowBuf[x * 3 + 0];
+                    var g8 = (double)rowBuf[x * 3 + 1];
+                    var r = (double)rowBuf[x * 3 + 2];
 
-                    // Ordered dither at the 8->5/6 bit drop. Truncating instead
-                    // posterises smooth artwork into bands on the panel; this
-                    // is the same discipline the firmware's vignette uses.
+                    // Vignette, baked here rather than on the display.
+                    //
+                    // The ESP32 used to do this: a 4x4 supersample of the
+                    // falloff curve per pixel over the whole source, plus its
+                    // own dither, on every track change. That is ~46k pixels x
+                    // 16 samples of float work on a 240 MHz core that is
+                    // already the bottleneck, and it forced a SECOND
+                    // quantisation of art this method had just carefully
+                    // dithered - the device was re-dithering an image that was
+                    // already RGB565, which is where a lot of the mud came from.
+                    //
+                    // Here it is exact 64-bit float on full-precision RGB, and
+                    // it costs nothing measurable. The curve is the signed-off
+                    // mockup's, in DISC pixel space, so it has to be evaluated
+                    // against the radius this source pixel will occupy once the
+                    // rotation upscales it - hence the DiscScale factor.
+                    var keep = VignetteKeep(x, y);
+                    r *= keep; g8 *= keep; b *= keep;
+
+                    // Ordered dither at the 8->5/6 bit drop, applied ONCE, after
+                    // every other pixel operation. Truncating instead posterises
+                    // smooth artwork into bands, and dithering before the
+                    // vignette would have the multiply smear the noise pattern.
                     var th = Bayer8[y & 7, x & 7];
-                    var r5 = Math.Min(31, (r + (th >> 3)) >> 3);
-                    var g6 = Math.Min(63, (g8 + (th >> 4)) >> 2);
-                    var b5 = Math.Min(31, (b + (th >> 3)) >> 3);
+                    var r5 = Math.Min(31, ((int)r + (th >> 3)) >> 3);
+                    var g6 = Math.Min(63, ((int)g8 + (th >> 4)) >> 2);
+                    var b5 = Math.Min(31, ((int)b + (th >> 3)) >> 3);
 
                     var v = (ushort)((r5 << 11) | (g6 << 5) | b5);
                     // Little-endian, matching lv_color_t on the ESP32.
