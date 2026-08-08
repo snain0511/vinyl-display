@@ -468,10 +468,13 @@ void draw_ring_band(uint16_t *band, int by, int first, int last, int32_t sweep)
     if (sweep < 0) return;
 
     const int c = VINYL_RECORD_D / 2;
-    const int32_t r2_out = RING_R_OUT * RING_R_OUT;
-    const int32_t r2_in  = RING_R_IN * RING_R_IN;
-    /* One row wider on the inside for the shadow hairline. */
-    const int32_t r2_sh  = (RING_R_IN - 1) * (RING_R_IN - 1);
+
+    /* Bounds carry one pixel of slack on each side, because the edges are
+     * antialiased below and a feathered pixel sits just outside the geometric
+     * radius. Culling on the exact radius would clip the very pixels the
+     * feathering exists to draw, putting the hard edge straight back. */
+    const int32_t r2_out_f2 = (RING_R_OUT + 1) * (RING_R_OUT + 1);
+    const int32_t r2_sh_f2  = (RING_R_IN - 2) * (RING_R_IN - 2);
 
     for (int y = first; y <= last; y++) {
         const int dy = y - c;
@@ -482,7 +485,7 @@ void draw_ring_band(uint16_t *band, int by, int first, int last, int32_t sweep)
          * two circles — which is precisely the band that carries the ring at 12
          * and 6 o'clock, where the arc runs horizontally. The result on the
          * panel was a ring with its top and bottom shaved flat. */
-        if (dy2 > r2_out) continue;
+        if (dy2 > r2_out_f2) continue;
 
         uint16_t *dst = band + (size_t)(y - by) * VINYL_RECORD_D;
 
@@ -497,8 +500,9 @@ void draw_ring_band(uint16_t *band, int by, int first, int last, int32_t sweep)
          * Rows nearer the poles than the inner radius cross the ring in ONE
          * run spanning the full chord, since there is no hole to skip over —
          * that is the half_sh < 0 case below. */
-        const int half_out = (int)sqrtf((float)(r2_out - dy2));
-        const int half_sh  = (dy2 < r2_sh) ? (int)sqrtf((float)(r2_sh - dy2)) : -1;
+        const int half_out = (int)sqrtf((float)(r2_out_f2 - dy2)) + 1;
+        const int half_sh  = (dy2 < r2_sh_f2)
+                           ? (int)sqrtf((float)(r2_sh_f2 - dy2)) - 1 : -1;
 
         for (int side = 0; side < 2; side++) {
             int xa, xb;
@@ -516,10 +520,40 @@ void draw_ring_band(uint16_t *band, int by, int first, int last, int32_t sweep)
             for (int x = xa; x <= xb; x++) {
                 const int dx = x - c;
                 const int32_t r2 = dx * dx + dy2;
-                if (r2 > r2_out || r2 < r2_sh) continue;
+                if (r2 > r2_out_f2 || r2 < r2_sh_f2) continue;
 
-                if (r2 < r2_in) {              /* hairline, no angle needed */
-                    dst[x] = blend565(dst[x], 0x0000, RING_OPA_SHADOW);
+                /* Antialias radially, on COVERAGE rather than a binary test.
+                 *
+                 * A pixel is either in or out of the annulus if the edge is a
+                 * radius comparison, so the boundary can only land on whole
+                 * pixels. On a 6 px stroke that quantisation is coarse enough
+                 * to read as flat facets — the ring looked like it was built
+                 * out of rectangles, worst on the inner edge where the
+                 * curvature is highest.
+                 *
+                 * Feathering each edge over one pixel of radius fixes it. The
+                 * radius is needed here rather than r2, but only for pixels
+                 * actually near an edge: the interior short-circuits at full
+                 * coverage, so the sqrt runs on roughly the two boundary pixels
+                 * per row per edge rather than on the whole stroke. */
+                const float r = sqrtf((float)r2);
+
+                /* Coverage of the stroke itself, 0..256. */
+                int cov = 256;
+                if (r > RING_R_OUT - 1.0f)      cov = (int)((RING_R_OUT - r) * 256.0f);
+                else if (r < RING_R_IN + 1.0f)  cov = (int)((r - RING_R_IN) * 256.0f);
+                if (cov > 256) cov = 256;
+
+                if (cov <= 0) {
+                    /* Inside the inner edge: the dark hairline, feathered the
+                     * same way so it does not reintroduce a hard step of its
+                     * own just under the stroke. */
+                    int scov = (int)((r - (RING_R_IN - 1.0f)) * 256.0f);
+                    if (scov > 256) scov = 256;
+                    if (scov > 0) {
+                        dst[x] = blend565(dst[x], 0x0000,
+                                          (RING_OPA_SHADOW * (uint32_t)scov) >> 8);
+                    }
                     continue;
                 }
 
@@ -530,7 +564,7 @@ void draw_ring_band(uint16_t *band, int by, int first, int last, int32_t sweep)
                 const int32_t turn = (int32_t)(ang * (4096.0f / 6.28318531f));
 
                 const uint32_t opa = (turn <= sweep) ? RING_OPA_ACT : RING_OPA_BG;
-                dst[x] = blend565(dst[x], 0xFFFF, opa);
+                dst[x] = blend565(dst[x], 0xFFFF, (opa * (uint32_t)cov) >> 8);
             }
         }
     }

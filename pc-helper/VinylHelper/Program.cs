@@ -187,6 +187,21 @@ internal static class Program
         var lastSentPlaying = (bool?)null;
         var lastSendAt = DateTime.MinValue;
 
+        // Frozen-position tracking.
+        //
+        // Browser sessions (YouTube Music in particular, which is the primary
+        // source here) report PlaybackStatus = Playing but never advance
+        // Position — sampling showed it stuck at its start value indefinitely.
+        // The display cannot tell that apart from a genuinely stalled track, so
+        // it either shows a progress ring pinned near zero for the whole song or,
+        // worse, keeps re-anchoring its own interpolation to the stale value.
+        //
+        // These track the last DISTINCT position SMTC reported and when it was
+        // seen, so a frozen session can be extrapolated from the wall clock.
+        double lastRawMs = -1;
+        var lastRawAt = DateTime.UtcNow;
+        var positionFrozen = false;
+
         // Reading commands is a separate pump so a silent display never blocks
         // metadata updates.
         var readerTask = ReadCommandsAsync(ws, sessions, ct);
@@ -268,6 +283,48 @@ internal static class Program
 
             var trackKey = $"{title}{artist}{duration.Ticks}";
             var trackChanged = trackKey != lastTrackKey;
+
+            // Extrapolate a frozen position from the wall clock.
+            //
+            // If SMTC keeps reporting the same Position while claiming to be
+            // Playing, it is not telling us where the track IS — it is telling
+            // us where the track started. YouTube Music in a browser does
+            // exactly this, and it is the primary source here, so without this
+            // the progress ring sits near zero for an entire song.
+            //
+            // The estimate re-anchors the instant SMTC reports a real change (a
+            // seek, or an app that updates properly), so a session that behaves
+            // snaps back to the truth instead of drifting on our guess.
+            var now = DateTime.UtcNow;
+            if (trackChanged)
+            {
+                // Reset rather than carrying the previous song's freeze state.
+                lastRawMs = position.TotalMilliseconds;
+                lastRawAt = now;
+                positionFrozen = false;
+            }
+            else if (Math.Abs(position.TotalMilliseconds - lastRawMs) > 250)
+            {
+                lastRawMs = position.TotalMilliseconds;   // SMTC moved: trust it
+                lastRawAt = now;
+                positionFrozen = false;
+            }
+            else if (playing && (now - lastRawAt) > TimeSpan.FromSeconds(2))
+            {
+                // Two seconds of "Playing" without movement. Real playback
+                // always crosses 250 ms in that time, so this is the frozen case.
+                if (!positionFrozen)
+                    Console.WriteLine("  position frozen — extrapolating from the clock");
+                positionFrozen = true;
+            }
+
+            if (positionFrozen && playing)
+            {
+                var est = lastRawMs + (now - lastRawAt).TotalMilliseconds;
+                if (duration > TimeSpan.Zero && est > duration.TotalMilliseconds)
+                    est = duration.TotalMilliseconds;
+                position = TimeSpan.FromMilliseconds(est);
+            }
 
             // Send metadata when the track changes or the position moved enough
             // to matter on a 480 px ring (~1 px of arc). Compare in
