@@ -188,8 +188,46 @@ static void Vinyl_Render_Task(void *arg)
          * a static redraw is the same cost as a moving one. */
         const int64_t t0 = esp_timer_get_time();
         Vinyl_Record_Draw(angle);
-        draw_us_total += (uint32_t)(esp_timer_get_time() - t0);
+        const uint32_t draw_us = (uint32_t)(esp_timer_get_time() - t0);
+        draw_us_total += draw_us;
         frames++;
+
+        /* TEMPORARY: draw time bucketed by rotation angle.
+         *
+         * This is the measurement that decides whether a tiled/swizzled source
+         * layout is worth building. The hypothesis is that rotated sampling
+         * walks a line at angle -theta through a row-major source, so
+         * near-vertical angles touch a fresh cache line per pixel and cost more
+         * than near-horizontal ones.
+         *
+         * If draw time varies strongly with angle, that hypothesis is live and a
+         * tile swizzle should flatten it. If it is flat across all buckets, the
+         * renderer is purely bandwidth-bound, no layout change can help, and the
+         * swizzler can be crossed off without writing it.
+         *
+         * 12 buckets of 30 degrees. Rotation is symmetric under 180 degrees for
+         * cache purposes, but the full circle is kept so an asymmetry would show
+         * up rather than being folded away. */
+        {
+            static uint32_t ang_us[12], ang_n[12];
+            const int b = ((int)angle / 30) % 12;
+            ang_us[b] += draw_us;
+            ang_n[b]++;
+
+            static int64_t ang_report_us;
+            if (now_us - ang_report_us >= 6000000) {
+                ang_report_us = now_us;
+                char line[160];
+                int n = 0;
+                for (int i = 0; i < 12; i++) {
+                    n += snprintf(line + n, sizeof(line) - n, "%lu ",
+                                  (unsigned long)(ang_n[i] ? ang_us[i] / ang_n[i] : 0));
+                    ang_us[i] = 0;
+                    ang_n[i] = 0;
+                }
+                ESP_LOGW(MAIN_TAG, "draw us by angle (0,30,..330): %s", line);
+            }
+        }
 
         /* Worst single frame in the window, and how much of it was the sleep.
          * Averages hid the problem: stage times stayed flat at ~22 ms while
@@ -205,9 +243,16 @@ static void Vinyl_Render_Task(void *arg)
          * this project was found by the WORST frame, not the average — stage
          * times stayed flat at ~22 ms while single frames hit 160 ms. If that
          * ever comes back, this prints; otherwise it stays quiet. */
-        if (now_us - report_us >= 30000000) {
+        /* 6 s, and unconditional while the renderer is being tuned.
+         *
+         * The 30 s threshold-gated version is right for a shipped build — a
+         * healthy render loop should say nothing — but it makes measuring
+         * painful: every parameter change costs a rebuild, a flash and a
+         * 30-40 s wait for one number, and if the change happens to land above
+         * the threshold it prints nothing at all and the run is wasted. */
+        if (now_us - report_us >= 6000000) {
             const float fps = frames * 1000000.0f / (float)(now_us - report_us);
-            if (fps < 35.0f || worst_us > 40000) {
+            {
                 extern uint32_t vinyl_rec_us_clear, vinyl_rec_us_rot, vinyl_rec_us_push;
                 ESP_LOGW(MAIN_TAG,
                          "record slow: %.1f FPS, %u us/frame (scrim %u, rotate %u, push %u) worst %u",

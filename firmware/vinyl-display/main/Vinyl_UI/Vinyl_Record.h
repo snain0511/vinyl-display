@@ -44,8 +44,32 @@ extern "C" {
  * frame (5.4 FPS) even with a small internal source — the argb8888 blend is
  * structural, not a memory effect. Not viable.
  *
- * The treated art is box-filtered down to this size in Vinyl_UI.c. */
-#define VINYL_RECORD_SRC_D  240
+ * The treated art is box-filtered down to this size in Vinyl_UI.c.
+ *
+ * 216, the largest square that actually lands in INTERNAL SRAM.
+ *
+ * The budget is exact and unforgiving, and it is worth writing down because
+ * three separate guesses missed it: 221,479 B free at init, minus the 15,360 B
+ * band, minus the 106,496 B reserved for WiFi, leaves 99,623 B for the source.
+ * 224 px needs 100,352 — short by 729 bytes. 216 px needs 93,312 and fits with
+ * ~6 KB to spare.
+ *
+ * When it does not fit the fallback is silent and only shows up later as a
+ * frame time, which is how 240 px sat in PSRAM unnoticed; Vinyl_Record_Init now
+ * logs the arithmetic explicitly when it falls back.
+ *
+ * It used to fall back to PSRAM because the reserve check demanded 120 KB be
+ * left over, and 221 KB free minus the 115 KB source minus the 15 KB band
+ * leaves exactly 120: it missed by a byte, silently, every boot. The reserve is
+ * 112 KB now (WiFi's own init measured ~100 KB, and the observed failures were
+ * at 53 KB and 19 KB), and the text masks were moved to PSRAM so they stop
+ * competing for the same space.
+ *
+ * That matters because more source pixels is the only lever left on rotation
+ * aliasing. A bilinear sampler was written and measured to fix it directly and
+ * was abandoned — see the comment at the pushRotateZoom call site — so the
+ * remaining fix is to give nearest-neighbour more to work with. */
+#define VINYL_RECORD_SRC_D  216
 
 /* Track-change dissolve, ms. The old cover mixes into the new one over this
  * long, one step per rendered frame. Long enough to read as a transition,

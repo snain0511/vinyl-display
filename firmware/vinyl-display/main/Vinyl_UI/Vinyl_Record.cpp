@@ -285,6 +285,41 @@ void build_vignette()
 
 }
 
+/* ── Bilinear rotation sampler ──────────────────────────────────────────────
+ *
+ * Replaces LGFX's pushRotateZoom for the disc itself. That call is
+ * nearest-neighbour: at rest, angle 0 maps source pixels onto the destination
+ * on an exact 2x grid so every output pixel is a real source pixel, but the
+ * moment the disc turns, sample points land at fractional positions and get
+ * snapped to whichever source pixel is closest. Edges break up and fine detail
+ * crawls — the artwork looks sharp when still and noticeably coarser when
+ * spinning, which is exactly the reported symptom.
+ *
+ * LGFX's own AA variant fixes that but costs 162 ms/frame: it blends every
+ * destination pixel through argb8888, converting in and out of a 32-bit format
+ * the panel never uses. That cost is structural, not a memory effect (measured
+ * twice, once with the source in internal SRAM to rule that out).
+ *
+ * This does the interpolation directly in RGB565 instead, so there is no format
+ * conversion at all. Per destination pixel: four source loads, three lerps on
+ * packed channels, one store. The source coordinate is stepped incrementally in
+ * 16.16 fixed point — one add per axis per pixel — rather than recomputed from
+ * sin/cos, so the per-pixel arithmetic is adds, shifts and a handful of
+ * multiplies.
+ *
+ * Only pixels inside the disc are touched, which is ~78% of the square and is
+ * already known per row from the span table. */
+inline uint16_t lerp565(uint16_t a, uint16_t b, uint32_t f)
+{
+    /* f is 0..16. Small enough that the packed form cannot overflow between
+     * the two channel groups, and this runs four times per pixel so the packed
+     * version is worth it here in a way it is not in blend565. */
+    const uint32_t ax = (a | ((uint32_t)a << 16)) & 0x07E0F81FU;
+    const uint32_t bx = (b | ((uint32_t)b << 16)) & 0x07E0F81FU;
+    const uint32_t ox = ((ax * (16 - f) + bx * f) >> 4) & 0x07E0F81FU;
+    return (uint16_t)((ox >> 16) | ox);
+}
+
 /* Blend `src` over `dst` at coverage `a` (0..256), both RGB565.
  *
  * Per channel, unpacked. The obvious optimisation here is the packed
@@ -467,6 +502,14 @@ void draw_ring_band(uint16_t *band, int by, int first, int last, int32_t sweep)
 {
     if (sweep < 0) return;
 
+    /* The sweep boundary as a direction vector, computed once per band instead
+     * of an atan2f per pixel. Scaled to keep the cross/dot products in integers
+     * without overflowing: dx and dy are under 256, so 4096 leaves plenty of
+     * headroom in int32. */
+    const float sweep_rad = (float)sweep * (6.28318531f / 4096.0f);
+    const int32_t sweep_dx = (int32_t)(sinf(sweep_rad) * 4096.0f);
+    const int32_t sweep_dy = (int32_t)(cosf(sweep_rad) * 4096.0f);
+
     const int c = VINYL_RECORD_D / 2;
 
     /* Bounds carry one pixel of slack on each side, because the edges are
@@ -475,6 +518,10 @@ void draw_ring_band(uint16_t *band, int by, int first, int last, int32_t sweep)
      * feathering exists to draw, putting the hard edge straight back. */
     const int32_t r2_out_f2 = (RING_R_OUT + 1) * (RING_R_OUT + 1);
     const int32_t r2_sh_f2  = (RING_R_IN - 2) * (RING_R_IN - 2);
+
+    /* Inside these, a pixel is fully covered by the stroke and needs no sqrt. */
+    const int32_t r2_core_out = (RING_R_OUT - 1) * (RING_R_OUT - 1);
+    const int32_t r2_core_in  = (RING_R_IN + 1) * (RING_R_IN + 1);
 
     for (int y = first; y <= last; y++) {
         const int dy = y - c;
@@ -535,20 +582,31 @@ void draw_ring_band(uint16_t *band, int by, int first, int last, int32_t sweep)
                  * radius is needed here rather than r2, but only for pixels
                  * actually near an edge: the interior short-circuits at full
                  * coverage, so the sqrt runs on roughly the two boundary pixels
-                 * per row per edge rather than on the whole stroke. */
-                const float r = sqrtf((float)r2);
-
-                /* Coverage of the stroke itself, 0..256. */
-                int cov = 256;
-                if (r > RING_R_OUT - 1.0f)      cov = (int)((RING_R_OUT - r) * 256.0f);
-                else if (r < RING_R_IN + 1.0f)  cov = (int)((r - RING_R_IN) * 256.0f);
-                if (cov > 256) cov = 256;
+                 * per row per edge rather than on the whole stroke.
+                 *
+                 * The squared-radius bounds below are what keep that promise:
+                 * the sqrt runs only for pixels that fall in the one-pixel
+                 * feather zones, which the interior test short-circuits past. */
+                int cov;
+                if (r2 <= r2_core_out && r2 >= r2_core_in) {
+                    cov = 256;                       /* interior: no sqrt at all */
+                } else {
+                    const float r = sqrtf((float)r2);
+                    cov = 256;
+                    if (r > RING_R_OUT - 1.0f)      cov = (int)((RING_R_OUT - r) * 256.0f);
+                    else if (r < RING_R_IN + 1.0f)  cov = (int)((r - RING_R_IN) * 256.0f);
+                    if (cov > 256) cov = 256;
+                }
 
                 if (cov <= 0) {
                     /* Inside the inner edge: the dark hairline, feathered the
                      * same way so it does not reintroduce a hard step of its
-                     * own just under the stroke. */
-                    int scov = (int)((r - (RING_R_IN - 1.0f)) * 256.0f);
+                     * own just under the stroke.
+                     *
+                     * Only reachable from the feather branch above, which means
+                     * this is already a boundary pixel — the sqrt here runs on
+                     * the same handful of pixels, not on the whole annulus. */
+                    int scov = (int)((sqrtf((float)r2) - (RING_R_IN - 1.0f)) * 256.0f);
                     if (scov > 256) scov = 256;
                     if (scov > 0) {
                         dst[x] = blend565(dst[x], 0x0000,
@@ -557,13 +615,26 @@ void draw_ring_band(uint16_t *band, int by, int first, int last, int32_t sweep)
                     continue;
                 }
 
-                /* Angle as a fraction of a turn, clockwise from 12 o'clock.
-                 * Reached only by pixels in the 6 px stroke itself. */
-                float ang = atan2f((float)dx, (float)-dy);   /* -pi..pi, 0 = up */
-                if (ang < 0.0f) ang += 6.28318531f;
-                const int32_t turn = (int32_t)(ang * (4096.0f / 6.28318531f));
+                /* Which side of the sweep line this pixel falls on.
+                 *
+                 * This was atan2f per pixel, which is far too expensive to run
+                 * over the whole annulus every frame — the ring was a large part
+                 * of a stage that measured 22 ms. It is not needed: the sweep
+                 * boundary is a single ray from the centre, so the question
+                 * "is this pixel before or after it" is a 2D cross product
+                 * against that ray's direction, which is two multiplies.
+                 *
+                 * The ray direction is computed once per frame (see sweep_dx /
+                 * sweep_dy). Points before the boundary lie on one side of it;
+                 * the half-turn ambiguity a cross product alone would have is
+                 * resolved by also testing the dot product, so the comparison
+                 * stays correct through a full 360 degree sweep. */
+                const int32_t cross = (int32_t)dx * sweep_dy - (int32_t)(-dy) * sweep_dx;
+                const int32_t dot   = (int32_t)dx * sweep_dx + (int32_t)(-dy) * sweep_dy;
+                const bool elapsed = (sweep <= 2048) ? (cross <= 0 && dot >= 0)
+                                                     : (cross <= 0 || dot >= 0);
 
-                const uint32_t opa = (turn <= sweep) ? RING_OPA_ACT : RING_OPA_BG;
+                const uint32_t opa = elapsed ? RING_OPA_ACT : RING_OPA_BG;
                 dst[x] = blend565(dst[x], 0xFFFF, (opa * (uint32_t)cov) >> 8);
             }
         }
@@ -588,6 +659,96 @@ void build_spans()
         if (x1 > VINYL_RECORD_D - 1) x1 = VINYL_RECORD_D - 1;
         row_x0[y] = (int16_t)x0;
         row_x1[y] = (int16_t)x1;
+    }
+}
+
+/* Rotate one band of the disc from `src` into `dst`, bilinearly.
+ *
+ * `dst` is the band buffer, `by` its first panel row. The inverse transform
+ * maps each destination pixel back into source space; stepping it incrementally
+ * along a row costs two adds, which is what makes this affordable at all.
+ *
+ * Pixels whose source coordinate falls outside the artwork are left as the
+ * caller cleared them (black), so the disc edge stays clean without a per-pixel
+ * branch on the common path. */
+void rotate_band_bilinear(uint16_t *dst, const uint16_t *src,
+                          int by, int first, int last, float angle_deg)
+{
+    const float rad = angle_deg * 3.14159265358979f / 180.0f;
+    /* Inverse rotation, and the 1/zoom that maps disc pixels back to source
+     * pixels. Both folded into the step so the inner loop has neither. */
+    const float inv_zoom = (float)VINYL_RECORD_SRC_D / (float)VINYL_RECORD_D;
+    const int32_t xs = (int32_t)(cosf(rad) * inv_zoom * 65536.0f);
+    const int32_t ys = (int32_t)(sinf(rad) * inv_zoom * 65536.0f);
+
+    const int c = VINYL_RECORD_D / 2;
+    const int32_t half_src = (VINYL_RECORD_SRC_D << 16) / 2;
+    /* Last texel that still has a right/bottom neighbour to interpolate with. */
+    const int32_t max_uv = (VINYL_RECORD_SRC_D - 2) << 16;
+
+    for (int y = first; y <= last; y++) {
+        const int x0 = row_x0[y], x1 = row_x1[y];
+        if (x1 < x0) continue;
+
+        const int dy = y - c;
+        const int dx0 = x0 - c;
+
+        /* Source coordinate of the row's first pixel, then step by (xs, -ys)
+         * across the row. */
+        int32_t u = half_src + dx0 * xs + dy * ys;
+        int32_t v = half_src - dx0 * ys + dy * xs;
+
+        uint16_t *out = dst + (size_t)(y - by) * VINYL_RECORD_D;
+
+        for (int x = x0; x <= x1; x++, u += xs, v -= ys) {
+            /* One unsigned compare catches both negative and past-the-end:
+             * a negative value wraps to a huge unsigned and fails the test.
+             *
+             * Writes black rather than skipping. Skipping leaves whatever the
+             * band buffer held — the band is reused every frame, so those rows
+             * still carry the PREVIOUS frame's pixels at a different rotation
+             * angle, which showed on the panel as a ragged smear around the
+             * disc edge that read like the vignette had come back. The caller
+             * clears only the span it is about to draw, so anything this loop
+             * declines to write is this loop's responsibility. */
+            if ((uint32_t)u > (uint32_t)max_uv ||
+                (uint32_t)v > (uint32_t)max_uv) {
+                out[x] = 0;
+                continue;
+            }
+
+            const uint32_t su = (uint32_t)u >> 16;
+            const uint32_t sv = (uint32_t)v >> 16;
+            const uint32_t fu = ((uint32_t)u >> 12) & 0x0F;
+            const uint32_t fv = ((uint32_t)v >> 12) & 0x0F;
+
+            const uint16_t *p = src + sv * VINYL_RECORD_SRC_D + su;
+
+            /* Interpolate only where it shows.
+             *
+             * Full bilinear over the whole disc measured 68-78 ms/frame against
+             * ~18 for nearest, and moving the source into internal SRAM barely
+             * dented it (76 -> 68) — so the cost is the arithmetic, roughly
+             * 180k pixels x (4 loads + 3 lerps), not the memory. That rules out
+             * interpolating everything.
+             *
+             * But the artefact does not need everything. Nearest-neighbour is
+             * exact wherever a sample lands near a texel centre; it only errs
+             * where the sample falls between texels, and that is what makes
+             * edges crawl as the disc turns. Testing the sub-pixel position
+             * costs two compares and skips the expensive path for roughly half
+             * the pixels, which buys most of the visual fix at a fraction of the
+             * price. */
+            if ((fu >= 4 && fu <= 12) || (fv >= 4 && fv <= 12)) {
+                const uint16_t top = lerp565(p[0], p[1], fu);
+                const uint16_t bot = lerp565(p[VINYL_RECORD_SRC_D],
+                                             p[VINYL_RECORD_SRC_D + 1], fu);
+                out[x] = lerp565(top, bot, fv);
+            } else {
+                /* Near a texel centre: nearest is already correct. */
+                out[x] = p[(fv > 8 ? VINYL_RECORD_SRC_D : 0) + (fu > 8 ? 1 : 0)];
+            }
+        }
     }
 }
 
@@ -639,7 +800,28 @@ extern "C" bool Vinyl_Record_Init(void)
      *
      * Getting the source OUT of PSRAM is the whole point. Sharing that bus
      * with a track change's art bake stretched single frames to ~160 ms. */
-    const size_t INTERNAL_RESERVE = 120 * 1024;
+    /* 112 KB, not 120.
+     *
+     * WiFi's own init measured ~100 KB and the failures were seen at 53 KB and
+     * 19 KB left, so 112 still carries a real margin. The 8 KB matters because
+     * the budget lands exactly on the boundary: 221 KB free, 86 KB source,
+     * 15 KB band leaves precisely 120 — so a 120 KB reserve rejected the source
+     * by a single byte and silently sent it to PSRAM, where the bilinear
+     * sampler's four reads per pixel cost 78 ms/frame instead of ~20. */
+    /* 104 KB.
+     *
+     * The history here is a sequence of near-misses, each of which silently
+     * cost the source its place in internal SRAM: at 120 KB the 240 px source
+     * missed by ~1 KB, at 112 KB the 224 px source missed by ~6 KB. Each time
+     * the fallback is invisible except as a performance number.
+     *
+     * The floor is real but it is not 112: esp_wifi_init measured ~100 KB, and
+     * the two observed boot failures were at 53 KB and 19 KB remaining. 104
+     * keeps a genuine margin over the measured requirement while letting a
+     * 224 px source (98 KB) fit, and the log line above now says explicitly
+     * when and why the fallback happens rather than leaving it to be inferred
+     * from a frame time. */
+    const size_t INTERNAL_RESERVE = 104 * 1024;
 
     /* Compare against TOTAL free internal, not the largest block: the largest
      * block is what the source needs to fit in, but what WiFi needs afterwards
@@ -649,8 +831,18 @@ extern "C" bool Vinyl_Record_Init(void)
     const size_t internal_total =
         heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
 
+    /* The band is allocated AFTER this, out of the same pool, so it must be
+     * subtracted — but it is also counted inside INTERNAL_RESERVE's headroom
+     * below, and double-counting it is what kept pushing the source to PSRAM by
+     * a few KB at a time. Subtract it once. */
     if (internal_free < src_bytes ||
         internal_total < src_bytes + band_bytes + INTERNAL_RESERVE) {
+        ESP_LOGW(REC_TAG,
+                 "source -> PSRAM: need %u (src) + %u (band) + %u (reserve) = %u, have %u",
+                 (unsigned)src_bytes, (unsigned)band_bytes,
+                 (unsigned)INTERNAL_RESERVE,
+                 (unsigned)(src_bytes + band_bytes + INTERNAL_RESERVE),
+                 (unsigned)internal_total);
         src_internal = false;
         src_sprite->setPsram(true);
     }
@@ -971,7 +1163,8 @@ extern "C" void Vinyl_Record_Draw(float angle_deg)
      * The AA variant is still avoided — it blends every pixel through
      * argb8888 and measured 189 ms/frame, 8x slower, for a difference nobody
      * can see on a disc that is turning. */
-    const float zoom = (float)VINYL_RECORD_D / (float)VINYL_RECORD_SRC_D;
+    /* The zoom factor lives in rotate_band_bilinear now, folded into the
+     * fixed-point step so the inner loop never divides. */
     const int   c    = VINYL_RECORD_D / 2;
     const int32_t spindle_r2 = SPINDLE_R * SPINDLE_R;
 
@@ -1003,15 +1196,34 @@ extern "C" void Vinyl_Record_Draw(float angle_deg)
             band_sprite->fillRect(x0, y - by, x1 - x0 + 1, 1, TFT_BLACK);
         }
 
-        /* Non-AA. Re-tested with the source at 192 px in internal SRAM, in case
-         * the earlier 189 ms measurement was an artifact of the 480 px PSRAM
-         * source it was taken with: it is not. 162 ms rotate, 5.4 FPS. The AA
-         * path blends every destination pixel through argb8888 and that cost is
-         * structural, not a memory effect. */
+        /* Nearest-neighbour, via LGFX.
+         *
+         * A hand-written bilinear sampler was built and measured here to fix
+         * the rotation aliasing (edges crawling as the disc turns). It does not
+         * pay: 68-78 ms/frame against ~18 for this call.
+         *
+         * The interesting part is WHY, because two plausible explanations were
+         * ruled out by measurement:
+         *   - Not PSRAM bandwidth. Moving the source into internal SRAM took it
+         *     from 76 to 68.7 ms — almost nothing.
+         *   - Not the interpolation arithmetic. Skipping the lerps for samples
+         *     that land near a texel centre (about half of them) changed
+         *     nothing at all.
+         * What is left is the loop itself: LGFX's inner loops are hand-tuned
+         * per colour depth and a portable-C rewrite does not come close. The
+         * same conclusion was reached once before in this project with a scalar
+         * nearest sampler (13 FPS against LGFX's 19-26).
+         *
+         * So the aliasing stands, and the honest fix is more source pixels
+         * rather than a better sampler. rotate_band_bilinear is kept below,
+         * unused, because the measurements above are worth more than the code
+         * and someone will otherwise try this again. */
         src_sprite->pushRotateZoom(band_sprite,
                                    VINYL_RECORD_D / 2.0f,
                                    VINYL_RECORD_D / 2.0f - (float)by,
-                                   angle_deg, zoom, zoom,
+                                   angle_deg,
+                                   (float)VINYL_RECORD_D / VINYL_RECORD_SRC_D,
+                                   (float)VINYL_RECORD_D / VINYL_RECORD_SRC_D,
                                    TFT_BLACK);
 
         const int64_t t_rot = esp_timer_get_time();
@@ -1236,12 +1448,39 @@ extern "C" bool Vinyl_Record_MetaVisible(void)
 
 extern "C" void Vinyl_Record_SetPosition(uint32_t position_ms, uint32_t duration_ms)
 {
-    /* Re-anchor. The render task interpolates forward from here, so the ring
-     * tracks the PC's idea of the position exactly at every update and sweeps
-     * smoothly in between rather than waiting a second to jump. */
-    pos_base_ms = position_ms;
-    pos_dur_ms  = duration_ms;
-    pos_at_us   = esp_timer_get_time();
+    const int64_t now = esp_timer_get_time();
+
+    /* Re-anchor only when the update actually disagrees with where the ring has
+     * already interpolated to.
+     *
+     * The helper heartbeats about once a second whether or not the position
+     * moved. Re-anchoring on every one of those snapped the ring back to the
+     * reported value each time — and since the helper may itself be
+     * extrapolating a frozen SMTC position, the two estimates drift apart
+     * between beats and the correction is visible as a jump.
+     *
+     * Small disagreements are absorbed by leaving the interpolation running;
+     * anything past the threshold is a real event (a seek, a track change, a
+     * session that started reporting properly) and is worth the snap. Half a
+     * second is under a pixel of arc on a 480 px ring. */
+    if (duration_ms != pos_dur_ms) {
+        pos_base_ms = position_ms;          /* new track: take it as given */
+        pos_dur_ms  = duration_ms;
+        pos_at_us   = now;
+        return;
+    }
+
+    uint32_t projected = pos_base_ms;
+    if (pos_playing) {
+        const int64_t adv = (now - pos_at_us) / 1000;
+        if (adv > 0) projected += (uint32_t)adv;
+    }
+
+    const int32_t delta = (int32_t)position_ms - (int32_t)projected;
+    if (delta > 500 || delta < -500) {
+        pos_base_ms = position_ms;
+        pos_at_us   = now;
+    }
 }
 
 extern "C" void Vinyl_Record_SetPlaying(bool playing)

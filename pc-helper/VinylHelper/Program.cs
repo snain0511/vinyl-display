@@ -309,14 +309,29 @@ internal static class Program
                 lastRawAt = now;
                 positionFrozen = false;
             }
-            else if (playing && (now - lastRawAt) > TimeSpan.FromSeconds(2))
+            else if (playing && (now - lastRawAt) > TimeSpan.FromMilliseconds(700))
             {
-                // Two seconds of "Playing" without movement. Real playback
-                // always crosses 250 ms in that time, so this is the frozen case.
+                // 700 ms of "Playing" without movement. Real playback crosses
+                // 250 ms well inside that, and the shorter window matters: until
+                // it fires the ring sits at the stale position, so a long delay
+                // reads on the panel as the progress being seconds behind.
                 if (!positionFrozen)
                     Console.WriteLine("  position frozen — extrapolating from the clock");
                 positionFrozen = true;
             }
+
+            // Gate the send on the RAW position, before extrapolation.
+            //
+            // This must not use the extrapolated value. The estimate advances
+            // continuously by construction, so comparing it against lastSentMs
+            // is always true — the helper then sends at the full poll rate, and
+            // every send re-anchors the firmware's own interpolation. Two clocks
+            // driving the same ring made it jump around instead of sweeping.
+            //
+            // The firmware interpolates between updates, so the send rate only
+            // needs to carry corrections, not motion.
+            var positionMoved = lastSentMs < 0 ||
+                Math.Abs(position.TotalMilliseconds - lastSentMs) > 400;
 
             if (positionFrozen && playing)
             {
@@ -325,14 +340,6 @@ internal static class Program
                     est = duration.TotalMilliseconds;
                 position = TimeSpan.FromMilliseconds(est);
             }
-
-            // Send metadata when the track changes or the position moved enough
-            // to matter on a 480 px ring (~1 px of arc). Compare in
-            // milliseconds, not by subtracting TimeSpans: the "nothing sent
-            // yet" sentinel is far enough from any real position that TimeSpan
-            // subtraction overflows.
-            var positionMoved = lastSentMs < 0 ||
-                Math.Abs(position.TotalMilliseconds - lastSentMs) > 400;
             // Play/pause must reach the display the moment it flips, or the
             // disc keeps spinning after a pause until the next position tick.
             var playStateChanged = lastSentPlaying != playing;
@@ -351,7 +358,11 @@ internal static class Program
                     duration_ms = (long)duration.TotalMilliseconds,
                     playing,
                 }, ct);
-                lastSentMs = position.TotalMilliseconds;
+                // The RAW position, not the extrapolated one that was just sent.
+                // positionMoved compares against this to decide whether SMTC has
+                // genuinely moved; storing the estimate here would make that
+                // comparison self-referential and it would fire every poll.
+                lastSentMs = lastRawMs;
                 lastSendAt = DateTime.UtcNow;
                 if (playStateChanged)
                 {
@@ -397,6 +408,16 @@ internal static class Program
                 {
                     Console.WriteLine(
                         $"    thumbnail is {LastThumbSide}px — good enough, skipping online lookup");
+                    // Commit the track key BEFORE leaving the iteration.
+                    //
+                    // This `continue` used to jump past the assignment at the
+                    // bottom of the loop, so lastTrackKey kept the PREVIOUS
+                    // track's value indefinitely. Every later cover upgrade then
+                    // compared its keyAtRequest against a stale key: the guard
+                    // that exists to drop artwork for a track that has already
+                    // been skipped either dropped the right cover or let a wrong
+                    // one through, which is the "wrong album art" symptom.
+                    lastTrackKey = trackKey;
                     await WaitForChangeAsync(ct);
                     continue;
                 }

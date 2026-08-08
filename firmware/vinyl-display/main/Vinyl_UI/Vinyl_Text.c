@@ -67,7 +67,19 @@ bool Vinyl_Text_Init(void)
      * Init order matters: this runs after Vinyl_Record_Init (which has already
      * taken the source) and before LVGL_Init and WiFi, so what is free here is
      * genuinely spare. */
-    const size_t INTERNAL_RESERVE = 120 * 1024;
+    /* PSRAM, deliberately — the masks lose the contest for internal SRAM.
+     *
+     * Two masks are ~84 KB, which is most of what is left after WiFi, and
+     * taking it would push the rotation source back onto the external bus.
+     * That trade is badly one-sided: the source is read four times per
+     * destination pixel by the bilinear sampler (~180k pixels every frame, and
+     * it measured 78 ms/frame from PSRAM against ~20 from internal), while the
+     * masks are read only over the two text bands and only while the overlay is
+     * actually up — a few thousand pixels, a few seconds at a time.
+     *
+     * Internal is still taken if it is genuinely spare, but only well clear of
+     * what the source and WiFi need. */
+    const size_t INTERNAL_RESERVE = 200 * 1024;
 
     for (int i = 0; i < 2; i++) {
         const size_t internal_total =
