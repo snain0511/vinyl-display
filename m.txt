@@ -1,47 +1,30 @@
-﻿Find and fix the ring jumping: the helper was fighting its own extrapolation
+﻿Album art: stop skipping the good cover, and stop aliasing it on the way down
 
-Diagnostics first, because the fault was not reproducible on demand and the
-serial log did not carry enough to attribute it. Every position update now logs
-the incoming value, what the ring had already interpolated to, the delta, the
-age of the anchor and the decision taken; Vinyl_Net logs each metadata frame as
-received, before anything downstream can reinterpret it.
+Two independent causes of "some album art looks fine, some looks pixelated",
+both on the host.
 
-That found it in one run:
+GoodThumbSide was 400. Any SMTC thumbnail at or above that skipped the iTunes
+lookup entirely on the theory that it already cleared the 480 px disc - but the
+art is resampled to VINYL_RECORD_SRC_D (216) and then upscaled ~2.2x by the
+rotation, so merely clearing the disc diameter is not the test. Tracks whose
+thumbnail happened to land at 400-500 px took that path and came out visibly
+softer than tracks that missed the threshold and got the real cover. That is
+exactly the "some fine, some bad" split.
 
-  rx: pos=126860
-  rx: pos=131764        <- +5s
-  rx: pos=185955        <- +54s in one second
-  pos: in=185955 proj=132945 d=53010 SNAP
+It is 640 now, above what iTunes returns, so the online cover effectively always
+wins. The thumbnail's job is to be the instant first frame, not the final image.
 
-The helper was sending the jumps; the firmware was correctly following them.
+The resize chain aliased. ToRgb565Disc halved ONCE and then made a single
+bicubic jump to the target - from 1200 that is a 2.8x step, and GDI+ bicubic
+samples a small fixed neighbourhood, so most source pixels are simply not read.
+Fine detail turns to speckle, which on the panel reads as low resolution. Now it
+halves repeatedly until within 2x of the target, where a bicubic kernel does
+cover the whole source area and each step is a true average.
 
-Cause: the freeze-extrapolation added for browser sessions was firing on
-sessions that were not frozen. Its window was 700 ms, but SMTC here updates
-about once a second, so a healthy session was declared frozen in the ordinary
-gap between two good updates. While extrapolating, lastRawMs stayed pinned at
-the value the freeze began from while the estimate ran ahead in real time, so
-every genuine update arrived far from what was being broadcast and the
-difference went out as one discontinuous leap. Window is 3 s now, longer than
-the real update interval, and a genuine SMTC movement clears the freeze state
-rather than only re-timestamping it.
+With that in place the iTunes fetch goes back up to 1200x1200 (it had been
+dropped to 600 on the reasoning that 600 oversamples a 480 px disc - true, but
+the target is the 216 px source, and more input detail survives the halving
+chain). The wire payload to the display is unchanged either way.
 
-Firmware side, two more:
-
-- The snap threshold was symmetric at +/-500 ms. SMTC does not deliver a clean
-  ramp: during a track change it repeats a stale position for two or three
-  updates while real time advances, then jumps to catch up, so nearly every
-  update crossed the threshold and each snap is a visible discontinuity. Now
-  asymmetric - 2 s forward, 3 s back - because a report behind the estimate is
-  the stutter case and worth absorbing, while a report ahead of it is what a
-  real seek looks like.
-
-- Corrections inside the threshold now glide instead of being discarded, so the
-  estimate actually converges rather than sitting a fixed distance off for the
-  whole track. The anchor timestamp has to move with the base when it does:
-  pos_base_ms is the position AT pos_at_us, and adjusting one without the other
-  re-derives the same projection. That bug made the estimate advance ~340 ms per
-  250 ms tick and re-snap in a sawtooth every fourth update.
-
-Also: only a TITLE change resets the ring now, not any metadata change. An
-artist string arriving differently - which happens when SMTC swaps between
-Artist and AlbumArtist - was being treated as a new track.
+Verified on hardware: "cover 1200x1200 from iTunes -> 216px source", against an
+SMTC thumbnail of 120x120 for the same track.

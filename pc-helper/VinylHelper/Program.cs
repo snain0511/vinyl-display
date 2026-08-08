@@ -46,16 +46,21 @@ internal static class Program
     // Decides whether the slow online lookup happens at all.
     private static int LastThumbSide;
 
-    // At or above this, the SMTC thumbnail is good enough for the 480 px disc
-    // and the online lookup is skipped entirely.
+    // At or above this, the SMTC thumbnail is good enough to skip the online
+    // lookup entirely.
     //
-    // Measured on this machine: YouTube Music in a browser hands SMTC only
-    // 150x150 -- the page's own favicon-grade thumbnail, not the 544x544 art
-    // YT Music serves to its own UI -- so for YT Music the upgrade genuinely is
-    // needed and this threshold will not fire. Native apps that hand over 400+
-    // (some Spotify builds, foobar2000 with embedded art) skip the network and
-    // get instant, sharp art.
-    private const int GoodThumbSide = 400;
+    // 640, not 400. The art source is resampled to VINYL_RECORD_SRC_D and then
+    // upscaled ~2.2x onto the disc, so the source needs real detail to survive
+    // the round trip — and a thumbnail that merely CLEARS the disc diameter
+    // does not. At 400 this threshold was the direct cause of "some album art
+    // looks fine, some looks pixelated": tracks whose thumbnail happened to
+    // land at 400-500 px skipped the 600 px iTunes cover and were visibly
+    // softer than tracks that missed the threshold and got the real lookup.
+    //
+    // Set above what iTunes returns (600) so the online cover effectively
+    // always wins. The thumbnail's job is to be the instant first frame, not
+    // the final image; the network path is what supplies the detail.
+    private const int GoodThumbSide = 640;
 
     // Idle poll. SMTC events (see WireSessionEvents) wake the loop the instant
     // anything actually changes, so this is only a safety net for the cases
@@ -709,17 +714,27 @@ internal static class Program
             // The 100x100 URL is a template: swap the size segment for a real
             // one.
             //
-            // 600, not 1200. The disc is 480 px, so 600 already oversamples it
-            // and the extra detail in a 1200 px JPEG is thrown away by the
-            // resize — while costing roughly 4x the bytes on a download that is
-            // the single slowest step in a track change. 600 -> 480 is a mild
-            // reduction that GDI+ handles in one pass.
-            artUrl = artUrl.Replace("100x100bb", "600x600bb");
+            // 1200, back up from 600. The earlier reasoning — that 600 already
+            // oversamples a 480 px disc — was measuring the wrong target. The
+            // art is resampled to VINYL_RECORD_SRC_D (216), not to 480, and
+            // then upscaled ~2.2x by the rotation, so what matters is how much
+            // real detail survives into that small source. Downsampling 1200 to
+            // 216 in two steps carries visibly more than 600 to 216 does,
+            // because the intermediate halving is a proper box average rather
+            // than a single wide bicubic jump.
+            //
+            // The extra bytes are on the PC's connection, not the ESP32's: the
+            // wire payload to the display is a fixed 91 KB regardless.
+            artUrl = artUrl.Replace("100x100bb", "1200x1200bb");
 
             var bytes = await Http.GetByteArrayAsync(artUrl, ct);
             using var ms = new MemoryStream(bytes);
             using var bmp = new Bitmap(ms);
-            Console.WriteLine($"    cover {bmp.Width}x{bmp.Height} from iTunes");
+            // Size is logged because it is the single best predictor of how the
+            // art will look on the panel: anything that arrives well under
+            // 1200 has been upscaled by Apple and will stay soft no matter what
+            // the resampling chain does with it.
+            Console.WriteLine($"    cover {bmp.Width}x{bmp.Height} from iTunes -> {ArtSize}px source");
             var packed = ToRgb565Disc(bmp);
             CoverCachePut(cacheKey, packed);
             return packed;
@@ -818,24 +833,54 @@ internal static class Program
 
     private static byte[] ToRgb565Disc(Bitmap source)
     {
-        // Two-step reduction when the source is much larger than the disc.
-        // GDI+ bicubic undersamples on a single big jump — halving first, then
-        // resampling to 480, keeps noticeably more detail on 1200 px covers.
+        // Repeated halving down to within 2x of the target, then one final
+        // bicubic step.
+        //
+        // GDI+ bicubic samples a fixed small neighbourhood, so a single large
+        // reduction — 1200 -> 216 is 5.6x — simply misses most source pixels
+        // and aliases: fine detail in album art turns into speckle, which reads
+        // on the panel as the image being low resolution. Halving is the case
+        // where a bicubic kernel does cover the whole source area, so each step
+        // is a true average and nothing is skipped.
+        //
+        // This used to halve ONCE regardless of how large the source was, which
+        // was enough for a 480 px target but not for 216: covers still arrived
+        // via a 2.8x final jump. Looping fixes that for any input size.
         Bitmap? intermediate = null;
         var side0 = Math.Min(source.Width, source.Height);
-        if (side0 >= ArtSize * 2)
+
+        // Square-crop up front so the halving loop stays square and centred.
+        if (source.Width != source.Height)
         {
-            var half = side0 / 2;
-            intermediate = new Bitmap(half, half, PixelFormat.Format24bppRgb);
-            using var gh = Graphics.FromImage(intermediate);
-            gh.InterpolationMode = InterpolationMode.HighQualityBicubic;
-            gh.PixelOffsetMode = PixelOffsetMode.HighQuality;
-            var crop0 = new Rectangle(
-                (source.Width - side0) / 2, (source.Height - side0) / 2,
-                side0, side0);
-            gh.DrawImage(source, new Rectangle(0, 0, half, half),
-                         crop0, GraphicsUnit.Pixel);
-            source = intermediate;
+            var sq = new Bitmap(side0, side0, PixelFormat.Format24bppRgb);
+            using (var gc = Graphics.FromImage(sq))
+            {
+                gc.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                gc.PixelOffsetMode = PixelOffsetMode.HighQuality;
+                gc.DrawImage(source,
+                             new Rectangle(0, 0, side0, side0),
+                             (source.Width - side0) / 2, (source.Height - side0) / 2,
+                             side0, side0, GraphicsUnit.Pixel);
+            }
+            intermediate?.Dispose();
+            intermediate = sq;
+            source = sq;
+        }
+
+        while (Math.Min(source.Width, source.Height) >= ArtSize * 2)
+        {
+            var half = Math.Min(source.Width, source.Height) / 2;
+            var step = new Bitmap(half, half, PixelFormat.Format24bppRgb);
+            using (var gh = Graphics.FromImage(step))
+            {
+                gh.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                gh.PixelOffsetMode = PixelOffsetMode.HighQuality;
+                gh.DrawImage(source, new Rectangle(0, 0, half, half),
+                             0, 0, source.Width, source.Height, GraphicsUnit.Pixel);
+            }
+            intermediate?.Dispose();
+            intermediate = step;
+            source = step;
         }
 
         using var square = new Bitmap(ArtSize, ArtSize, PixelFormat.Format24bppRgb);
