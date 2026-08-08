@@ -29,6 +29,7 @@
 
 #include "Vinyl_Record.h"
 #include "Vinyl_Panel.h"
+#include "Vinyl_Text.h"
 
 #include <cstring>
 #include <cmath>
@@ -83,10 +84,29 @@ uint16_t *pending_art = nullptr;      /* freshly baked, waiting to mix in */
 bool      xfade_active = false;
 int64_t   xfade_start_us = 0;
 
-/* How much of the text scrim is revealed, 0..256. Written from the LVGL thread,
- * read from the render task; a plain int is fine, since a torn read cannot
- * happen on a 32-bit aligned word and a frame either way is invisible. */
-volatile int scrim_reveal = 0;
+/* ── Metadata overlay state ─────────────────────────────────────────────────
+ *
+ * The reveal is a state machine clocked by the render task off esp_timer, not
+ * an lv_anim. Two reasons, both structural:
+ *
+ *   - The scrim and the text must carry the SAME opacity at every instant, or
+ *     the block does not read as one object. Driving them from one variable in
+ *     one pass makes that true by construction; two animators on two renderers
+ *     can only approximate it.
+ *   - lv_anim advances inside lv_timer_handler, which competes with the art
+ *     bake and the WebSocket for core 0. Running the ramp off the wall clock
+ *     here means the fade holds its timing regardless of LVGL's load — the same
+ *     reasoning that already puts the rotation angle on esp_timer. */
+enum MetaPhase { META_OFF, META_IN, META_HOLD, META_OUT };
+
+volatile int      meta_want_shown = 0;   /* set from the LVGL thread */
+MetaPhase         meta_phase = META_OFF; /* owned by the render task */
+int64_t           meta_phase_us = 0;     /* when the current phase began */
+int               meta_opa = 0;          /* 0..256, published for the dump */
+int               meta_rise = VINYL_META_RISE_PX;
+
+/* Progress ring, permille. Negative hides it. */
+volatile int ring_permille = -1;
 
 /* Per-row keep factor for the scrim, indexed from the panel's BOTTOM edge up.
  * Built once at init from the same smootherstep+gamma curve the design was
@@ -252,6 +272,98 @@ void build_vignette()
 
 }
 
+/* Blend `src` over `dst` at coverage `a` (0..256), both RGB565.
+ *
+ * Channels are separated into a 32-bit word so all three lerp in one multiply
+ * each rather than three separate unpack/pack rounds. R and B occupy bits
+ * 0-4 / 16-20 after the split and G stays in place, which is the standard
+ * 0x07E0F81F trick: the two halves cannot carry into one another as long as the
+ * blend factor is <= 256, so one mask cleans up both.
+ *
+ * No dithering here, deliberately. The scrim ramp IS dithered (it is a smooth
+ * gradient over a large area, exactly where RGB565 bands into visible
+ * contours), but glyph edges are a few pixels of steep coverage change where
+ * dither reads as fringing rather than as smoothness. */
+inline uint16_t blend565(uint16_t dst, uint16_t src, uint32_t a)
+{
+    if (a == 0) return dst;
+    if (a >= 256) return src;
+    const uint32_t d = (dst | ((uint32_t)dst << 16)) & 0x07E0F81FU;
+    const uint32_t s = (src | ((uint32_t)src << 16)) & 0x07E0F81FU;
+    const uint32_t o = ((((s - d) * a) >> 8) + d) & 0x07E0F81FU;
+    return (uint16_t)((o >> 16) | o);
+}
+
+/* Text colours, from the approved mockup: #f0ece4 title, #b8b2a8 artist. */
+constexpr uint16_t TEXT_COL_TITLE  = ((0xF0 >> 3) << 11) | ((0xEC >> 2) << 5) | (0xE4 >> 3);
+constexpr uint16_t TEXT_COL_ARTIST = ((0xB8 >> 3) << 11) | ((0xB2 >> 2) << 5) | (0xA8 >> 3);
+
+/* Panel row where the artist line starts, so the two colours can be told apart
+ * without a second mask. */
+constexpr int TEXT_ARTIST_ROW = VINYL_TEXT_ARTIST_Y;
+
+/* Advance the reveal state machine. Called once per frame from the render task,
+ * which is the only thread that touches meta_phase. */
+void meta_tick()
+{
+    const int64_t now = esp_timer_get_time();
+    const bool want = meta_want_shown != 0;
+
+    /* A reveal request during the fade-out (or the hold) restarts the dwell
+     * rather than queueing: a track change while the previous name is still up
+     * should show the new name for a full 4 s, not inherit the old timer. */
+    if (want && meta_phase != META_IN && meta_phase != META_HOLD) {
+        meta_phase = META_IN;
+        /* Continue from the current opacity if a fade-out was in flight, so an
+         * interrupted animation does not jump back to fully transparent. */
+        meta_phase_us = now - (int64_t)meta_opa * VINYL_META_IN_MS * 1000 / 256;
+    } else if (want && meta_phase == META_HOLD) {
+        meta_phase_us = now;          /* restart the dwell */
+    } else if (!want && (meta_phase == META_IN || meta_phase == META_HOLD)) {
+        meta_phase = META_OUT;
+        meta_phase_us = now - (int64_t)(256 - meta_opa) * VINYL_META_OUT_MS * 1000 / 256;
+    }
+
+    const int64_t dt_ms = (now - meta_phase_us) / 1000;
+
+    switch (meta_phase) {
+    case META_OFF:
+        meta_opa = 0;
+        meta_rise = VINYL_META_RISE_PX;
+        break;
+
+    case META_IN: {
+        int t = (int)((dt_ms * 256) / VINYL_META_IN_MS);
+        if (t >= 256) { t = 256; meta_phase = META_HOLD; meta_phase_us = now; }
+        /* ease-out cubic, matching lv_anim_path_ease_out closely enough that
+         * the motion is indistinguishable from what it replaces. */
+        const int inv = 256 - t;
+        const int e = 256 - ((inv * inv * inv) >> 16);
+        meta_opa = e;
+        meta_rise = (VINYL_META_RISE_PX * (256 - e)) >> 8;
+        break;
+    }
+
+    case META_HOLD:
+        meta_opa = 256;
+        meta_rise = 0;
+        if (dt_ms >= VINYL_META_HOLD_MS) {
+            meta_phase = META_OUT;
+            meta_phase_us = now;
+        }
+        break;
+
+    case META_OUT: {
+        int t = (int)((dt_ms * 256) / VINYL_META_OUT_MS);
+        if (t >= 256) { t = 256; meta_phase = META_OFF; }
+        const int e = (t * t) >> 8;              /* ease-in quadratic */
+        meta_opa = 256 - e;
+        meta_rise = (VINYL_META_RISE_PX * e) >> 8;
+        break;
+    }
+    }
+}
+
 /* Per-row horizontal span of the inscribed circle, precomputed at init.
  *
  * The disc is a circle inside a square, so ~21% of the destination sprite is
@@ -266,6 +378,71 @@ int16_t row_x1[VINYL_RECORD_D];   /* inclusive */
  * fixed disc at the centre that is redrawn identically every frame, so it is
  * composited once per frame but never needs its own push region. */
 constexpr int SPINDLE_R = VINYL_SPINDLE_HOLE_D / 2;
+
+/* ── Progress ring ──────────────────────────────────────────────────────────
+ *
+ * Geometry matches what the LVGL arc drew: 6 px wide, flush to the panel edge,
+ * starting at 12 o'clock and sweeping clockwise. Two arcs in one pass — a faint
+ * full circle for the track's total length and a brighter one for the elapsed
+ * part, plus a dark hairline underneath so white stays legible on pale covers.
+ *
+ * Drawn analytically per row. The alternative — an A8 mask like the text — would
+ * need regenerating on every position update and cost 230 KB to store; the ring
+ * is a pure function of radius and angle, so computing it is cheaper than
+ * remembering it. */
+constexpr int RING_W       = 6;
+constexpr int RING_R_OUT   = VINYL_RECORD_D / 2;             /* 240, panel edge */
+constexpr int RING_R_IN    = RING_R_OUT - RING_W;            /* 234 */
+constexpr uint32_t RING_OPA_ACT    = 140;   /* elapsed, ~55% */
+constexpr uint32_t RING_OPA_BG     = 23;    /* remaining, ~9% */
+constexpr uint32_t RING_OPA_SHADOW = 97;    /* hairline under both, ~38% */
+
+void draw_ring_band(uint16_t *band, int by, int first, int last)
+{
+    const int permille = ring_permille;
+    if (permille < 0) return;
+
+    const int c = VINYL_RECORD_D / 2;
+    const int32_t r2_out = RING_R_OUT * RING_R_OUT;
+    const int32_t r2_in  = RING_R_IN * RING_R_IN;
+    /* One row wider on the inside for the shadow hairline. */
+    const int32_t r2_sh  = (RING_R_IN - 1) * (RING_R_IN - 1);
+
+    /* Elapsed sweep in the same units atan2 is compared against below: turns
+     * measured clockwise from 12 o'clock, scaled to 0..4096 to stay integer. */
+    const int32_t sweep = (int32_t)(((int64_t)permille * 4096) / 1000);
+
+    for (int y = first; y <= last; y++) {
+        const int dy = y - c;
+        const int32_t dy2 = dy * dy;
+        if (dy2 > r2_out) continue;
+
+        uint16_t *dst = band + (size_t)(y - by) * VINYL_RECORD_D;
+        const int x0 = row_x0[y], x1 = row_x1[y];
+
+        for (int x = x0; x <= x1; x++) {
+            const int dx = x - c;
+            const int32_t r2 = dx * dx + dy2;
+            if (r2 > r2_out || r2 < r2_sh) continue;
+
+            /* Angle as a fraction of a turn, clockwise from 12 o'clock.
+             * atan2f is only called for the few thousand pixels inside the
+             * annulus, not the whole disc. */
+            float ang = atan2f((float)dx, (float)-dy);       /* -pi..pi, 0 = up */
+            if (ang < 0.0f) ang += 6.28318531f;
+            const int32_t turn = (int32_t)(ang * (4096.0f / 6.28318531f));
+
+            uint32_t opa;
+            if (r2 < r2_in) {
+                opa = RING_OPA_SHADOW;                       /* hairline */
+                dst[x] = blend565(dst[x], 0x0000, (opa * 256) >> 8);
+                continue;
+            }
+            opa = (turn <= sweep) ? RING_OPA_ACT : RING_OPA_BG;
+            dst[x] = blend565(dst[x], 0xFFFF, (opa * 256) >> 8);
+        }
+    }
+}
 
 void build_spans()
 {
@@ -640,6 +817,12 @@ extern "C" void Vinyl_Record_Draw(float angle_deg)
      * race the reads below. */
     xfade_step();
 
+    /* Advance the reveal once per frame, before any band is composited, so
+     * every band in this frame uses the SAME opacity and rise. Ticking per band
+     * would shear the overlay: the top of the text would carry a different
+     * opacity from the bottom. */
+    meta_tick();
+
     const int off = (VINYL_DISPLAY_D - VINYL_RECORD_D) / 2;
     uint16_t *const band = (uint16_t *)band_sprite->getBuffer();
     const uint16_t *const src = (const uint16_t *)src_sprite->getBuffer();
@@ -725,29 +908,41 @@ extern "C" void Vinyl_Record_Draw(float angle_deg)
             for (int x = sa; x <= sb; x++) dst[x] = 0;
         }
 
-        /* Text scrim: darken the bottom rows so the track name has something to
-         * sit on. Fixed to the panel while the artwork turns underneath it, so
-         * unlike the vignette it cannot be baked into the source and runs here
-         * per frame — but only over the revealed part of the strip, and only
-         * while the overlay is up.
+        /* ── The overlay: scrim, then text, in that order ───────────────────
          *
-         * `reveal` slides the ramp's top edge: at 256 the whole gradient shows,
-         * at 0 none of it does. That is what makes the shadow grow up from the
-         * panel edge with the text and retract with it. */
-        const int reveal = scrim_reveal;
-        if (reveal > 0) {
+         * Both are composited into the band BEFORE it is pushed, so what
+         * reaches the panel is already the finished image. This is the whole
+         * architectural fix: there is exactly one writer for these pixels, so
+         * the text cannot be erased by the disc underneath it and needs no
+         * arbitration with LVGL at all.
+         *
+         * Scrim first because the text sits ON it — the shadow is what makes
+         * the words legible over bright artwork, so it has to be applied to the
+         * artwork before the glyphs are laid over the result.
+         *
+         * `opa` fades both together, which is what the mockup's `.meta` does to
+         * its children. `rise` shifts only the text: the scrim is anchored to
+         * the panel edge in the mockup (`bottom: 0`) and does not travel. */
+        const int opa = meta_opa;
+        if (opa > 0) {
+            /* Scrim: a per-row darkening ramp, dithered.
+             *
+             * Dithering is not optional on a gradient this large — a smooth
+             * RGB565 ramp quantises into visible concentric bands, which this
+             * project has already fought twice (the vignette bake and LVGL's
+             * own lv_color_mix). The Bayer threshold participates in the single
+             * quantisation back to 5/6 bits so each channel dithers at its own
+             * LSB. */
             for (int y = first; y <= last; y++) {
                 const int from_bottom = VINYL_RECORD_D - 1 - y;
                 if (from_bottom >= VINYL_SCRIM_H) continue;
 
-                /* The whole strip is always its full height; `reveal` is an
-                 * OPACITY, not an extent. The mockup fades `.meta` in as one
-                 * block — the scrim never grows or slides, it just appears with
-                 * the text. Scale the row's darkening toward "no darkening" by
-                 * the current opacity. */
+                /* The strip is always its full height; `opa` is an OPACITY, not
+                 * an extent. The mockup fades `.meta` in as one block — the
+                 * scrim never grows or slides, it appears with the text. */
                 const uint32_t base = scrim_keep[from_bottom];
                 const uint32_t k_row =
-                    VIG_ONE - (((VIG_ONE - base) * (uint32_t)reveal) >> 8);
+                    VIG_ONE - (((VIG_ONE - base) * (uint32_t)opa) >> 8);
                 if (k_row >= VIG_ONE) continue;
 
                 const int x0 = row_x0[y], x1 = row_x1[y];
@@ -781,6 +976,58 @@ extern "C" void Vinyl_Record_Draw(float angle_deg)
                     dst[x] = (uint16_t)((r << 11) | (g << 5) | b);
                 }
             }
+
+            /* Text: blend the alpha mask LVGL rasterised at the last track
+             * change. Reading `live` once here (rather than per row) means a
+             * track change landing mid-band composites one mask or the other,
+             * never half of each.
+             *
+             * `rise` offsets which mask row lands on which panel row, so the
+             * block travels up as it fades in. Sampling the mask at
+             * (panel_row + rise) moves the glyphs UP the panel as rise falls to
+             * zero, matching the mockup's translateY(18px) -> 0. */
+            const vinyl_text_mask_t *tm = Vinyl_Text_Get();
+            if (tm != nullptr && tm->ready && tm->alpha != nullptr) {
+                for (int y = first; y <= last; y++) {
+                    const int my = y - VINYL_TEXT_Y0 + meta_rise;
+                    if (my < 0 || my >= VINYL_TEXT_H) continue;
+
+                    const int mx0 = tm->row_x0[my];
+                    const int mx1 = tm->row_x1[my];
+                    if (mx1 < mx0) continue;             /* empty row */
+
+                    /* Clip to the disc: the mask is full panel width but the
+                     * glass is round, and a glyph outside the circle would be
+                     * written into a band region that is never pushed. */
+                    int x0 = mx0 > row_x0[y] ? mx0 : row_x0[y];
+                    int x1 = mx1 < row_x1[y] ? mx1 : row_x1[y];
+                    if (x1 < x0) continue;
+
+                    const uint16_t col = (y >= TEXT_ARTIST_ROW)
+                                       ? TEXT_COL_ARTIST : TEXT_COL_TITLE;
+                    const uint8_t *mrow = tm->alpha + (size_t)my * VINYL_TEXT_W;
+                    uint16_t *dst = band + (size_t)(y - by) * VINYL_RECORD_D;
+
+                    for (int x = x0; x <= x1; x++) {
+                        const uint32_t a = mrow[x];
+                        if (a == 0) continue;
+                        /* Glyph coverage times the block's opacity: one
+                         * multiply, and it is what makes the text fade in step
+                         * with the scrim rather than merely at the same time. */
+                        dst[x] = blend565(dst[x], col, (a * (uint32_t)opa) >> 8);
+                    }
+                }
+            }
+        }
+
+        /* Progress ring, drawn last so it sits above the scrim at the rim.
+         *
+         * Analytic rather than masked: it is an annulus, so the test is a
+         * radius band per pixel, and the arc's extent is one angle comparison.
+         * That costs less than storing and reading a 480x480 mask would, and it
+         * updates for free when the value changes. */
+        if (ring_permille >= 0) {
+            draw_ring_band(band, by, first, last);
         }
 
 
@@ -830,11 +1077,23 @@ extern "C" bool Vinyl_Record_HasArt(void)
     return has_art;
 }
 
-extern "C" void Vinyl_Record_SetScrim(int reveal_0_256)
+extern "C" void Vinyl_Record_ShowMeta(bool shown)
 {
-    if (reveal_0_256 < 0) reveal_0_256 = 0;
-    if (reveal_0_256 > 256) reveal_0_256 = 256;
-    scrim_reveal = reveal_0_256;
+    /* Just a request. The render task owns the phase and the timing, so this
+     * cannot race the animation — the worst case is the change is seen one
+     * frame later, which is 29 ms and invisible. */
+    meta_want_shown = shown ? 1 : 0;
+}
+
+extern "C" bool Vinyl_Record_MetaVisible(void)
+{
+    return meta_phase != META_OFF;
+}
+
+extern "C" void Vinyl_Record_SetProgress(int permille)
+{
+    if (permille > 1000) permille = 1000;
+    ring_permille = permille;
 }
 
 /* Dump a coarse ASCII rendering of the disc to the console.
@@ -858,10 +1117,8 @@ extern "C" void Vinyl_Record_DumpFrame(void)
     const int32_t sin_fp = (int32_t)(sinf(rad) * scale * 65536.0f);
     const int32_t half_src = (VINYL_RECORD_SRC_D << 16) / 2;
     const int c = VINYL_RECORD_D / 2;
-    const int shown = (VINYL_SCRIM_H * scrim_reveal) >> 8;
-
-    printf("--- frame: angle=%.1f scrim_reveal=%d shown=%d ---\n",
-           (double)current_angle, scrim_reveal, shown);
+    printf("--- frame: angle=%.1f meta_opa=%d rise=%d phase=%d ---\n",
+           (double)current_angle, meta_opa, meta_rise, (int)meta_phase);
     /* Print the scrim curve itself so its effect can be read directly rather
      * than inferred from artwork that has its own bright and dark regions. */
     /* Scrim: print at the mockup's own stop positions so the two can be
@@ -908,10 +1165,14 @@ extern "C" void Vinyl_Record_DumpFrame(void)
                 lum = (((p >> 11) & 0x1F) * 2 + ((p >> 5) & 0x3F) + (p & 0x1F) * 2) / 4;
             }
             /* The source already carries the vignette, so only the scrim is
-             * applied here — same straight multiply as the draw loop. */
+             * applied here — same straight multiply as the draw loop, scaled by
+             * the block's current opacity. */
             const int from_bottom = VINYL_RECORD_D - 1 - y;
-            if (from_bottom < shown) {
-                lum = lum * scrim_keep[from_bottom] / VIG_ONE;
+            if (from_bottom < VINYL_SCRIM_H && meta_opa > 0) {
+                const uint32_t base = scrim_keep[from_bottom];
+                const uint32_t k =
+                    VIG_ONE - (((VIG_ONE - base) * (uint32_t)meta_opa) >> 8);
+                lum = lum * k / VIG_ONE;
             }
             line[n++] = " .:-=+*#%@"[lum > 63 ? 9 : (lum * 10) / 64];
         }

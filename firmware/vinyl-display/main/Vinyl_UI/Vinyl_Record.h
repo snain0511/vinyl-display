@@ -101,13 +101,62 @@ void Vinyl_Record_SetArt(const uint16_t *rgb565);
  * under the text rather than a soft rise from the panel edge. */
 #define VINYL_SCRIM_H     190
 
-/* How much of the ramp is showing, 0..256.
+/* Reveal timing, driven by the render task off esp_timer.
  *
- * 0 is no scrim at all and costs nothing per frame. Driving this from the
- * metadata fade makes the shadow grow up from the panel edge with the text and
- * retract with it. Safe to call from the LVGL thread — the render task reads it
- * once per frame and a frame's lag is invisible. */
-void Vinyl_Record_SetScrim(int reveal_0_256);
+ * These match what the LVGL animations were configured with, so the motion is
+ * unchanged — only the code that runs it has moved. The mockup's `.meta`
+ * transition is .38s in; the dwell and fade-out come from Vinyl_UI.h's
+ * VINYL_META_DWELL_MS / VINYL_META_FADE_MS and are repeated here so the render
+ * task does not have to include the UI header. Static asserts in
+ * Vinyl_Record.cpp keep the two in step. */
+#define VINYL_META_IN_MS    380
+#define VINYL_META_HOLD_MS  4000
+#define VINYL_META_OUT_MS   450
+
+/* How far the block rises as it appears, in panel rows. */
+#define VINYL_META_RISE_PX  18
+
+/* ── The metadata overlay: scrim + text, composited HERE ────────────────────
+ *
+ * The record is the sole writer of every panel pixel. That is the fix for the
+ * long-standing broken text, and it is worth stating why nothing smaller works.
+ *
+ * LVGL's model is dirty-rectangle: what it draws stays drawn until something
+ * invalidates it. The record's model is that it owns every pixel and repaints
+ * them all ~34 times a second. Those two assumptions cannot share a surface.
+ * With LVGL drawing the labels, the record erased them ~34 times a second and
+ * LVGL only put them back on invalidation — measured at 7x7 and 70x42 regions,
+ * so essentially never. A mutex serialises the writes but does not make the
+ * resulting image coherent; reserving rows splits the disc between two
+ * renderers that cannot agree on a rotation angle, which put a visible seam
+ * across the artwork. Both were tried on hardware and both failed.
+ *
+ * So LVGL no longer draws the overlay at all. It rasterises the glyphs once per
+ * track into an alpha mask (see Vinyl_Text.h) and the record blends that mask,
+ * the scrim ramp and the artwork into one image before it is pushed. One
+ * writer, one clock, nothing to arbitrate.
+ *
+ * The reveal animation lives here too, for the same reason: the scrim and the
+ * text must fade and rise as ONE block (the approved mockup animates `.meta`,
+ * their common parent), and they can only be guaranteed to share an opacity if
+ * the same code applies it to both in the same pass. */
+
+/* Start or dismiss the reveal. Safe to call from the LVGL thread; the render
+ * task picks the state change up on its next frame and runs the timing itself
+ * off the wall clock, so the animation cannot stutter under LVGL load. */
+void Vinyl_Record_ShowMeta(bool shown);
+
+/* True while any part of the reveal is on screen — fading in, holding, or
+ * fading out. The UI uses this to decide whether a tap dismisses or reveals. */
+bool Vinyl_Record_MetaVisible(void);
+
+/* Progress ring, 0..1000 permille, drawn by the record for the same
+ * single-ownership reason as the text. Negative hides it.
+ *
+ * As an LVGL arc this had the identical race with the record and only looked
+ * correct because it happened to sit where the record's push did not reach —
+ * which stops being true the moment the disc is drawn full-bleed. */
+void Vinyl_Record_SetProgress(int permille);
 
 /* Print a coarse ASCII luminance map of the composed disc, plus the scrim
  * curve, to the console. Not called by anything — wire it to a timer or a

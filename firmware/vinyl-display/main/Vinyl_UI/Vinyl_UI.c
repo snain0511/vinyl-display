@@ -1,5 +1,6 @@
 #include "Vinyl_UI.h"
 #include "Vinyl_Record.h"
+#include "Vinyl_Text.h"
 
 #include <string.h>
 #include <stdlib.h>
@@ -9,18 +10,12 @@
 
 static const char *VINYL_TAG = "Vinyl";
 
-/* Palette. Presentation-only — nothing outside this file picks vinyl colours. */
+/* Palette. Only the two the art bake still uses — the text and ring colours
+ * moved into Vinyl_Record.cpp with the code that draws them (TEXT_COL_TITLE,
+ * TEXT_COL_ARTIST, RING_OPA_*), so there is one definition per colour rather
+ * than an LVGL style and a compositor constant that can drift apart. */
 #define COL_BG          lv_color_black()
 #define COL_VINYL       lv_color_hex(0x101012)   /* not pure black: reads as a disc, not a hole */
-#define COL_TEXT        lv_color_hex(0xf0ece4)
-#define COL_TEXT_MUTED  lv_color_hex(0xb8b2a8)
-
-/* Ring is white at low opacity rather than a colour pulled from the art: it
- * never clashes with a cover and needs no fallback for greyscale or near-black
- * artwork. Accent extraction is an M4 addition — one JSON field, one setter. */
-#define RING_ACT_OPA    140   /* ~55% */
-#define RING_BG_OPA     23    /* ~9%  */
-#define RING_SHADOW_OPA 97    /* ~38%, keeps white legible on pale covers */
 
 /* Treatment strengths, as 0-255 alphas applied when baking.
  *
@@ -37,13 +32,11 @@ static lv_obj_t *scr;
 static lv_obj_t *disc;            /* transparent: parent for the art source */
 static lv_obj_t *art_canvas;      /* off-screen source the record is baked from */
 static lv_obj_t *sheen;           /* fixed highlight, must NOT rotate */
-static lv_obj_t *ring_shadow;
-static lv_obj_t *progress_ring;
-static lv_obj_t *meta_layer;      /* scrim + text, fades in and out */
-static lv_obj_t *title_label;
-static lv_obj_t *artist_label;
 
-static lv_timer_t   *meta_timer;
+/* No meta_layer, labels, or arc. Everything that puts pixels on the panel is
+ * composited by the record — see the overlay comment further down. LVGL keeps
+ * only the hidden art canvas it bakes the disc source from. */
+
 static bool          spin_running;
 static vinyl_cmd_cb_t cmd_cb;
 
@@ -75,12 +68,8 @@ static lv_point_t press_point;
 /**********************
  *  STATIC PROTOTYPES
  **********************/
-static void meta_hide_timer_cb(lv_timer_t *t);
-static void meta_opa_exec_cb(void *obj, int32_t opa);
 static void screen_event_cb(lv_event_t *e);
 static void build_disc(void);
-static void build_ring(void);
-static void build_meta(void);
 static void bake_band(int y_start, int y_end);
 static void bake_start(void);
 static void fill_placeholder(void);
@@ -348,278 +337,65 @@ static void build_disc(void)
      * task's rate. Geometry lives in VINYL_SPINDLE_HOLE_D. */
 }
 
-static void build_ring(void)
-{
-    /* A dark hairline under the ring so white still separates from a pale cover.
-     * Drawn as a slightly wider arc beneath the real one. */
-    ring_shadow = lv_arc_create(scr);
-    lv_obj_set_size(ring_shadow, VINYL_DISC_D, VINYL_DISC_D);
-    lv_obj_center(ring_shadow);
-    lv_obj_remove_style(ring_shadow, NULL, LV_PART_KNOB);
-    lv_obj_remove_style(ring_shadow, NULL, LV_PART_INDICATOR);
-    lv_obj_clear_flag(ring_shadow, LV_OBJ_FLAG_CLICKABLE);
-    lv_arc_set_bg_angles(ring_shadow, 0, 360);
-    lv_obj_set_style_arc_width(ring_shadow, VINYL_RING_W + 2, LV_PART_MAIN);
-    lv_obj_set_style_arc_color(ring_shadow, COL_BG, LV_PART_MAIN);
-    lv_obj_set_style_arc_opa(ring_shadow, RING_SHADOW_OPA, LV_PART_MAIN);
-
-    progress_ring = lv_arc_create(scr);
-    lv_obj_set_size(progress_ring, VINYL_DISC_D, VINYL_DISC_D);
-    lv_obj_center(progress_ring);
-    lv_obj_remove_style(progress_ring, NULL, LV_PART_KNOB);   /* no drag handle */
-    lv_obj_clear_flag(progress_ring, LV_OBJ_FLAG_CLICKABLE);
-
-    /* 12 o'clock start, full sweep. */
-    lv_arc_set_bg_angles(progress_ring, 270, 270 + 360);
-    lv_arc_set_rotation(progress_ring, 0);
-    lv_arc_set_range(progress_ring, 0, 1000);                 /* permille */
-    lv_arc_set_value(progress_ring, 0);
-
-    lv_obj_set_style_arc_width(progress_ring, VINYL_RING_W, LV_PART_MAIN);
-    lv_obj_set_style_arc_color(progress_ring, lv_color_white(), LV_PART_MAIN);
-    lv_obj_set_style_arc_opa(progress_ring, RING_BG_OPA, LV_PART_MAIN);
-    lv_obj_set_style_arc_width(progress_ring, VINYL_RING_W, LV_PART_INDICATOR);
-    lv_obj_set_style_arc_color(progress_ring, lv_color_white(), LV_PART_INDICATOR);
-    lv_obj_set_style_arc_opa(progress_ring, RING_ACT_OPA, LV_PART_INDICATOR);
-}
-
-/* How far the text block rises as it appears. Enough to register as motion,
- * small enough that the scrim's own travel stays below the panel edge. */
-#define META_RISE_PX    18
-
-/* Scrim height, and the layer that carries it plus the rise it travels
- * through. One definition, so the layer, the label offsets and the record's
- * reserve can never drift apart — they did, and text at the top of the strip
- * fell outside the reserved rows. */
-/* Scrim height. Single source of truth is Vinyl_Record.h, which the record
- * uses to size the strip it hands back. */
-#define META_SCRIM_H    VINYL_SCRIM_H
-
-/* Panel rows the record must leave to LVGL while the overlay is up: the scrim
- * plus the rise the block travels through. */
-#define META_RESERVE_ROWS   (META_SCRIM_H + META_RISE_PX)
-
-static void build_meta(void)
-{
-    /* Overlay holding the scrim and both labels, faded as a unit.
-     *
-     * Full screen, as in the approved version. The scrim canvas is positioned
-     * relative to this, and the alpha blend depends on the layer covering the
-     * artwork it blends against — shrinking it to the strip moved the labels
-     * and broke the composite. */
-    meta_layer = lv_obj_create(scr);
-    lv_obj_remove_style_all(meta_layer);
-    lv_obj_set_size(meta_layer, VINYL_DISC_D, VINYL_DISC_D);
-    lv_obj_center(meta_layer);
-    lv_obj_clear_flag(meta_layer, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
-    /* Explicitly transparent so the layer contributes nothing of its own — the
-     * screen's chroma key shows through and the flush skips it. */
-    lv_obj_set_style_bg_opa(meta_layer, LV_OPA_TRANSP, 0);
-    /* Children are clipped to this layer by default (no OVERFLOW_VISIBLE),
-     * which is what lets the reveal slide the scrim down past the panel edge
-     * without the overhang drawing anywhere. */
-
-    /* The scrim from the approved mockup: black fading up from the bottom edge
-     * to transparent, with the text sitting on it. LVGL 8.2 objects cannot
-     * fade to transparent, but a canvas in TRUE_COLOR_ALPHA format carries
-     * per-pixel alpha — so the gradient is computed once here, pixel by pixel.
-     * The panel is physically round, so a full-width strip needs no clipping:
-     * its corners fall outside the glass.
-     *
-     * (No shadow styles anywhere: in LVGL 8 `shadow_*` on a label draws a BOX
-     * shadow around the label's rectangle, which showed on the panel as a
-     * rectangular outline. There is no text shadow in 8.2.) */
-    /* 116 tall: the strip top sits at y=364, eight rows ABOVE the title's top —
-     * the black rises from the bottom edge, reaches the text, and stops. The
-     * taller strips all read as a faint grey box floating above the title. */
-    /* The scrim from the approved mockup: black fading up from the bottom edge
-     * to transparent, with the text sitting on it. LVGL 8.2 objects cannot
-     * fade to transparent, but a canvas in TRUE_COLOR_ALPHA format carries
-     * per-pixel alpha — so the gradient is computed once here, pixel by pixel.
-     * The panel is physically round, so a full-width strip needs no clipping:
-     * its corners fall outside the glass.
-     *
-     * (No shadow styles anywhere: in LVGL 8 `shadow_*` on a label draws a BOX
-     * shadow around the label's rectangle, which showed on the panel as a
-     * rectangular outline. There is no text shadow in 8.2.)
-     *
-     * This canvas only composites correctly if LVGL has the album art in its
-     * own draw buffer to blend against — which means the record must leave
-     * these rows alone while the overlay is up. That is what the bottom
-     * reserve is for; without it the alpha blends against an empty buffer and
-     * the strip reads as a solid black box.
-     *
-     * 116 tall: the strip top sits at y=364, eight rows ABOVE the title's top —
-     * the black rises from the bottom edge, reaches the text, and stops. The
-     * taller strips all read as a faint grey box floating above the title. */
-    /* No scrim canvas and no artwork strip here: the RECORD draws the shadow,
-     * as part of the same pass that draws the disc.
-     *
-     * Both previous attempts split the disc between two renderers — the record
-     * above a reserved strip, LVGL below — and photographs of the panel showed
-     * why that can never work: a hard horizontal seam across the artwork, with
-     * a rectangular slab of stale, rotation-misaligned art beneath it. The two
-     * renderers cannot agree on an angle, and no amount of invalidation tuning
-     * fixes that.
-     *
-     * LVGL keeps only the two labels, which sit on top of whatever the record
-     * has drawn and need no blending. */
-
-    title_label = lv_label_create(meta_layer);
-    lv_obj_set_width(title_label, 330);
-    lv_label_set_long_mode(title_label, LV_LABEL_LONG_SCROLL_CIRCULAR);
-    lv_obj_set_style_text_align(title_label, LV_TEXT_ALIGN_CENTER, 0);
-    lv_obj_set_style_text_color(title_label, COL_TEXT, 0);
-    lv_obj_set_style_text_font(title_label, &lv_font_montserrat_16, 0);
-    lv_label_set_text(title_label, "Nothing playing");
-    lv_obj_align(title_label, LV_ALIGN_TOP_MID, 0, 372);
-
-    artist_label = lv_label_create(meta_layer);
-    lv_obj_set_width(artist_label, 330);
-    lv_label_set_long_mode(artist_label, LV_LABEL_LONG_SCROLL_CIRCULAR);
-    lv_obj_set_style_text_align(artist_label, LV_TEXT_ALIGN_CENTER, 0);
-    lv_obj_set_style_text_color(artist_label, COL_TEXT_MUTED, 0);
-    lv_obj_set_style_text_font(artist_label, &lv_font_montserrat_14, 0);
-    lv_label_set_text(artist_label, "");
-    lv_obj_align(artist_label, LV_ALIGN_TOP_MID, 0, 404);
-
-    /* Start hidden and collapsed: the record is clean until something changes,
-     * and the first reveal grows the shadow up from the bottom edge rather than
-     * cutting it in at full height. Opacity is set on the children, matching
-     * how the fade animates them. */
-    meta_opa_exec_cb(NULL, LV_OPA_TRANSP);
-    lv_obj_add_flag(meta_layer, LV_OBJ_FLAG_HIDDEN);
-}
-
-/* Wrappers with the exec-callback signature. Casting the 3-arg style setters
- * directly would be a mismatched function-pointer call. */
-/* Fade the CHILDREN, never the layer.
+/* The progress ring is drawn by the record now — see Vinyl_Record_SetProgress.
  *
- * Same reason as the rise: setting opa on a 480x480 parent makes LVGL
- * composite the whole object every step, invalidating far beyond the strip and
- * repainting rows the record no longer covers. Fading the three children
- * individually keeps every redraw inside the reserved region.
+ * As an LVGL arc it had exactly the same race as the text: the record repaints
+ * every disc row ~34 times a second and LVGL repainted the arc only when its
+ * value changed. It looked correct only because it sat at the rim, where the
+ * push happened not to reach — which stopped being true once the disc was drawn
+ * full-bleed. Rather than wait for that to resurface as a third symptom, the
+ * ring moved to the compositor with the rest of the overlay.
  *
- * The scrim keeps its own object pointer so it can fade with the rest — its
- * per-pixel alpha is multiplied by this. */
-/* One opacity for the whole block — scrim and text together.
- *
- * This is what the signed-off mockup does: `.meta` carries opacity 0 -> 1 and
- * translateY(18px) -> 0 over 380 ms, and the scrim is a child of it at a fixed
- * 190 px. The scrim does not grow, slide, or animate independently; it simply
- * fades in with the words sitting on it.
- *
- * The record draws the scrim, so its opacity is driven through
- * Vinyl_Record_SetScrim on the same 0..255 ramp as the labels. */
-static void meta_opa_exec_cb(void *obj, int32_t opa)
-{
-    LV_UNUSED(obj);
-    const lv_opa_t o = (lv_opa_t)opa;
-    if (title_label)  lv_obj_set_style_opa(title_label,  o, 0);
-    if (artist_label) lv_obj_set_style_opa(artist_label, o, 0);
-    /* 0..255 -> 0..256, so full opacity is the complete ramp. */
-    Vinyl_Record_SetScrim(opa >= LV_OPA_COVER ? 256 : (int)opa);
-}
+ * lv_arc_set_value also invalidated the full 480x480 bounding box on every
+ * position update, forcing a redraw and a flush that contended with the record
+ * through the panel mutex — measured as frame times swinging 21 -> 43 ms while
+ * the render stages themselves stayed flat. That cost is gone with the widget. */
 
-/* Grow the scrim upward from the bottom edge.
+/* The metadata overlay has no LVGL objects at all.
  *
- * The dark band is a reveal, not a static strip: as the text fades in the
- * shadow extends up from the panel edge, reaches a little past where the title
- * sits, and holds there until the fade-out pulls it back down.
+ * Scrim, both text lines and the progress ring are composited by the record —
+ * see the block comment on Vinyl_Record_ShowMeta. LVGL's remaining job is to
+ * rasterise glyphs into an alpha mask on a track change (Vinyl_Text_Set), which
+ * is layout and font work, not drawing.
  *
- * `shown_h` is how many rows of the gradient should be visible. The canvas is
- * SLID DOWN by the remainder rather than resized: a canvas is an lv_img and
- * draws from its top-left, so shrinking its height would clip the dark bottom
- * of the buffer and keep the transparent top — the opposite of the wanted
- * effect. Sliding it down past the panel edge hides the dark end and leaves
- * the soft top edge sitting wherever the reveal has reached.
+ * Why the widgets could not stay: LVGL's model is that what it draws persists
+ * until invalidated; the record's is that it owns every pixel every frame. On
+ * one write-only framebuffer those cannot both hold. Reserving the text rows
+ * for LVGL was tried and split the disc between two renderers that disagreed on
+ * the rotation angle, leaving a hard seam with misaligned artwork below it.
+ * Hiding LVGL's untouched pixels behind a chroma key was tried and traded the
+ * black boxes for a purple halo. Both are patches over the same root cause, and
+ * single ownership is the only thing that removes it.
  *
- * meta_layer clips its children, so the part pushed below the edge costs
- * nothing and every invalidation stays inside the reserved rows. */
+ * What is lost with lv_label: LV_LABEL_LONG_SCROLL_CIRCULAR. Long titles clip
+ * at 330 px rather than scrolling. The mockup sets a fixed width and lets the
+ * text sit, so this matches the approved design — but it is a real behaviour
+ * change from what was on the panel, and a scrolling title would now have to be
+ * an x-offset driven by the compositor. */
 
-/* Rise the LABELS, never the layer.
+/* The reveal is no longer an lv_anim.
  *
- * translate_y on meta_layer moved a 480x480 object, so LVGL invalidated a
- * full-screen-wide band every animation step and repainted it with the layer's
- * background. The record had stopped pushing the reserved rows by then, so
- * those repaints appeared as black rectangles sweeping down the disc toward
- * the text — the exact artifact this animation was supposed to be a subtle
- * flourish for.
+ * There were three animations here — opacity on the labels, translate_y on the
+ * labels, and the scrim's opacity poked through to the record — and keeping
+ * them in step was structural guesswork: LVGL advanced two of them inside
+ * lv_timer_handler on core 0 while the record sampled the third whenever its
+ * frame happened to land. The mockup animates `.meta`, ONE parent carrying both
+ * the scrim and the words, so they are guaranteed to share an opacity at every
+ * instant. Three separate ramps can only approximate that.
  *
- * Translating just the two labels confines the invalidation to the text lines
- * themselves, which sit inside the reserved strip where LVGL is already the
- * only writer. */
-static void meta_ty_exec_cb(void *obj, int32_t ty)
-{
-    LV_UNUSED(obj);
-    if (title_label)  lv_obj_set_style_translate_y(title_label,  (lv_coord_t)ty, 0);
-    if (artist_label) lv_obj_set_style_translate_y(artist_label, (lv_coord_t)ty, 0);
-}
-
-static void meta_hidden_cb(lv_anim_t *a)
-{
-    LV_UNUSED(a);
-    lv_obj_add_flag(meta_layer, LV_OBJ_FLAG_HIDDEN);
-    /* Belt and braces: the fade should already have driven this to 0. */
-    Vinyl_Record_SetScrim(0);
-}
+ * Vinyl_Record.cpp now runs the whole thing as a state machine clocked off
+ * esp_timer, applying one opacity and one rise to both layers in the same pass.
+ * That makes "they fade as one block" true by construction rather than by
+ * tuning, and it keeps the timing steady under LVGL load — the same reason the
+ * rotation angle already came off the wall clock.
+ *
+ * The dwell also moved: the record holds for VINYL_META_HOLD_MS and fades
+ * itself out, so there is no lv_timer to cancel and no ready-callback to race
+ * a new reveal. */
 
 static void meta_set_shown(bool shown)
 {
-    if (shown) {
-        lv_obj_clear_flag(meta_layer, LV_OBJ_FLAG_HIDDEN);
-    }
-    /* Kill any anims in flight first — a reveal landing mid-hide otherwise
-     * starts from a half-faded value and the motion stutters. */
-    lv_anim_del(meta_layer, meta_opa_exec_cb);
-    lv_anim_del(meta_layer, meta_ty_exec_cb);
-
-    /* A bare opacity ramp reads as cheap however it is eased. The refinement
-     * is fade + rise: the block drifts up ~18 px while fading in and settles,
-     * then sinks away on the fade out. If the block is fully hidden, start the
-     * rise from the bottom; mid-fade interrupts continue from where they are. */
-    /* Read the state off a child, since that is what the animations drive. */
-    lv_coord_t ty_now = title_label
-                      ? lv_obj_get_style_translate_y(title_label, 0) : 0;
-    const lv_opa_t opa_now = title_label
-                           ? lv_obj_get_style_opa(title_label, 0) : LV_OPA_TRANSP;
-    if (shown && opa_now == LV_OPA_TRANSP) {
-        ty_now = META_RISE_PX;
-    }
-
-    lv_anim_t a;
-    lv_anim_init(&a);
-    lv_anim_set_var(&a, meta_layer);
-    lv_anim_set_exec_cb(&a, meta_opa_exec_cb);
-    lv_anim_set_values(&a, opa_now, shown ? LV_OPA_COVER : LV_OPA_TRANSP);
-    lv_anim_set_time(&a, shown ? 380 : VINYL_META_FADE_MS);
-    lv_anim_set_path_cb(&a, shown ? lv_anim_path_ease_out : lv_anim_path_ease_in);
-    if (!shown) {
-        /* Hand the strip back to the record once the text has actually gone. */
-        lv_anim_set_ready_cb(&a, meta_hidden_cb);
-    }
-    lv_anim_start(&a);
-
-    lv_anim_t m;
-    lv_anim_init(&m);
-    lv_anim_set_var(&m, meta_layer);
-    lv_anim_set_exec_cb(&m, meta_ty_exec_cb);
-    lv_anim_set_values(&m, ty_now, shown ? 0 : META_RISE_PX);
-    lv_anim_set_time(&m, shown ? 380 : VINYL_META_FADE_MS);
-    lv_anim_set_path_cb(&m, shown ? lv_anim_path_ease_out : lv_anim_path_ease_in);
-    lv_anim_start(&m);
-
-    /* No third animation. The scrim rides the opacity ramp above, exactly as
-     * the mockup has it — one block, fading and rising together. Sliding the
-     * shadow's edge separately was my own addition and is not the approved
-     * behaviour. */
-}
-
-static void meta_hide_timer_cb(lv_timer_t *t)
-{
-    LV_UNUSED(t);
-    meta_set_shown(false);
-    meta_timer = NULL;
+    Vinyl_Record_ShowMeta(shown);
 }
 
 /* Tap reveals the track name; horizontal swipe asks the PC to change track.
@@ -651,10 +427,9 @@ static void screen_event_cb(lv_event_t *e)
     }
     if (adx < VINYL_TAP_MAX_PX && ady < VINYL_TAP_MAX_PX) {
         /* Tapping while the name is up dismisses it, so metadata is never stuck
-         * waiting out a timer. */
-        if (meta_timer) {
-            lv_timer_del(meta_timer);
-            meta_timer = NULL;
+         * waiting out its dwell. The record owns the phase, so it is also the
+         * thing that knows whether anything is currently visible. */
+        if (Vinyl_Record_MetaVisible()) {
             meta_set_shown(false);
         } else {
             Vinyl_UI_RevealMetadata();
@@ -672,27 +447,27 @@ void Vinyl_UI_Init(void)
     lv_obj_clean(scr);
     lv_obj_clear_flag(scr, LV_OBJ_FLAG_SCROLLABLE);
 
-    /* The screen paints NOTHING. This is the fix behind every "black box"
-     * symptom in this UI.
+    /* LVGL has nothing left to draw on this panel.
      *
-     * The screen was LV_OPA_COVER black, so any redraw LVGL performed over the
-     * disc area — a label repaint, an animation step, an invalidation of any
-     * kind — filled that region with opaque black before drawing the widget.
-     * The record had already put artwork there, straight to the panel, and
-     * LVGL knew nothing about it. That is what produced the boxes sweeping
-     * down the panel, the rectangular slab across the disc, and the black bar
-     * behind the text: one cause, three symptoms, none of them the scrim.
+     * Every visible element — disc, vignette, scrim, both text lines, progress
+     * ring — is composited by the record and pushed as one finished image. The
+     * only LVGL object still alive is the hidden canvas that the album art is
+     * baked into, which is a source buffer, not something that is shown.
      *
-     * The screen is filled with the chroma key instead. LVGL still paints a
-     * background — it has to, the buffer would otherwise hold stale pixels —
-     * but the flush recognises the key and skips those runs, so the record's
-     * artwork survives underneath and only real widgets reach the panel. */
-    lv_obj_set_style_bg_color(scr, lv_color_hex(0xF81F), 0);
-    lv_obj_set_style_bg_opa(scr, LV_OPA_COVER, 0);
+     * That retires the chroma key. It existed because LVGL's flush hands back
+     * whole rectangles including pixels it never painted, so a redraw over the
+     * disc stamped the screen's background across the record's artwork; the key
+     * marked "not drawn" so the flush could skip those runs. It half-worked and
+     * cost two distinct bugs — a green wash from lv_color_hex being handed an
+     * RGB565 pattern where it wanted RGB888, then a purple halo in the corners
+     * between the disc circle and the square panel edge, which the record never
+     * writes and the flush therefore never corrected. With no widgets over the
+     * disc there is nothing to skip and no key to get wrong.
+     *
+     * The screen stays transparent so LVGL's flush is never invoked for it. */
+    lv_obj_set_style_bg_opa(scr, LV_OPA_TRANSP, 0);
 
     build_disc();
-    build_ring();
-    build_meta();
 
     /* The whole panel is the touch target. */
     lv_obj_add_flag(scr, LV_OBJ_FLAG_CLICKABLE);
@@ -724,10 +499,12 @@ void Vinyl_UI_SetCommandHandler(vinyl_cmd_cb_t cb)
 
 void Vinyl_UI_RevealMetadata(void)
 {
+    /* No dwell timer here any more. The record holds the overlay for
+     * VINYL_META_HOLD_MS and fades it out itself, which removes the lv_timer
+     * that a second reveal used to have to cancel — and with it a race where a
+     * track change arriving mid-fade inherited the previous track's remaining
+     * dwell instead of getting a full one. */
     meta_set_shown(true);
-    if (meta_timer) lv_timer_del(meta_timer);
-    meta_timer = lv_timer_create(meta_hide_timer_cb, VINYL_META_DWELL_MS, NULL);
-    lv_timer_set_repeat_count(meta_timer, 1);
 }
 
 void Vinyl_UI_SetPlaying(bool playing)
@@ -752,7 +529,7 @@ void Vinyl_UI_SetPosition(uint32_t position_ms, uint32_t duration_ms)
     last_track.duration_ms = duration_ms;
 
     if (duration_ms == 0) {
-        lv_arc_set_value(progress_ring, 0);
+        Vinyl_Record_SetProgress(0);
         return;
     }
     if (position_ms > duration_ms) position_ms = duration_ms;
@@ -760,17 +537,13 @@ void Vinyl_UI_SetPosition(uint32_t position_ms, uint32_t duration_ms)
     /* 64-bit intermediate: position_ms * 1000 overflows uint32 past ~72 minutes. */
     const uint32_t permille = (uint32_t)(((uint64_t)position_ms * 1000) / duration_ms);
 
-    /* Only touch the widget when the drawn value actually changes.
-     *
-     * Position arrives several times a second (the helper heartbeats at 1 Hz,
-     * the self-test at 4 Hz), and lv_arc_set_value invalidates the full
-     * 480x480 arc bounding box every call. That forces LVGL into a redraw and
-     * a flush, which then contends with the record's own panel writes through
-     * the mutex — measured as frame times swinging from 21 ms to 43 ms while
-     * the render stages themselves stayed flat. At 1000 permille over a
-     * typical track a real change is a few times a second at most. */
-    if ((int32_t)permille == lv_arc_get_value(progress_ring)) return;
-    lv_arc_set_value(progress_ring, (int16_t)permille);
+    /* Straight to the record. No change-detection needed any more: this is a
+     * single int store that the compositor reads once per frame, not a widget
+     * invalidation. The old lv_arc_set_value forced a full 480x480 redraw and a
+     * flush that contended with the record through the panel mutex — frame
+     * times swung 21 -> 43 ms while the render stages stayed flat — which is
+     * why the value had to be diffed before writing it. */
+    Vinyl_Record_SetProgress((int)permille);
 }
 
 void Vinyl_UI_SetTrack(const vinyl_track_t *track)
@@ -780,17 +553,24 @@ void Vinyl_UI_SetTrack(const vinyl_track_t *track)
     bool changed = false;
 
     if (strncmp(track->title, last_track.title, sizeof(last_track.title)) != 0) {
-        lv_label_set_text(title_label, track->title);
         strncpy(last_track.title, track->title, sizeof(last_track.title) - 1);
         last_track.title[sizeof(last_track.title) - 1] = '\0';
         changed = true;
     }
 
     if (strncmp(track->artist, last_track.artist, sizeof(last_track.artist)) != 0) {
-        lv_label_set_text(artist_label, track->artist);
         strncpy(last_track.artist, track->artist, sizeof(last_track.artist) - 1);
         last_track.artist[sizeof(last_track.artist) - 1] = '\0';
         changed = true;
+    }
+
+    /* Rasterise both lines together, once, only when something actually
+     * changed. This is the whole of LVGL's remaining involvement in the
+     * overlay: it lays out and renders glyphs into an alpha mask, and the
+     * record blends that mask every frame. Doing it here — on the LVGL thread,
+     * at a track change — keeps the font engine off the render path entirely. */
+    if (changed) {
+        Vinyl_Text_Set(last_track.title, last_track.artist);
     }
 
     Vinyl_UI_SetPosition(track->position_ms, track->duration_ms);

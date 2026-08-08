@@ -34,10 +34,13 @@ void example_lvgl_flush_cb(lv_disp_drv_t *drv, const lv_area_t *area, lv_color_t
      * the record's artwork. That single behaviour produced every "black box"
      * symptom this UI has had.
      *
-     * COL_KEY marks "not drawn": the screen and the metadata layer are filled
-     * with it instead of black, and any run of it is skipped here so the
-     * record's pixels survive underneath. Widgets themselves are opaque and
-     * push normally.
+     * NOTE: as of the compositor rework this path is effectively dead. LVGL has
+     * no visible objects left — the record composites the disc, scrim, text and
+     * ring and pushes them as one finished image, so nothing invalidates and
+     * this callback is not expected to run. The key-skip is kept as a guard
+     * rather than deleted: it costs nothing when there is nothing to flush, and
+     * if a widget is ever added back it is the difference between that widget
+     * appearing and it stamping a black rectangle over the artwork.
      *
      * Serialised against the record render task on core 1: both copy into the
      * same framebuffer, and interleaved writes tear. */

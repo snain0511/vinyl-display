@@ -12,6 +12,7 @@
 #include "Button_Driver.h"
 #include "Vinyl_UI.h"
 #include "Vinyl_Record.h"
+#include "Vinyl_Text.h"
 #include "Vinyl_Net.h"
 #include "GT911.h"
 #include "BAT_Driver.h"
@@ -260,6 +261,14 @@ void app_main(void)
     const bool record_ok = Vinyl_Record_Init();
     if (!record_ok) {
         ESP_LOGE(MAIN_TAG, "record renderer unavailable — disc will not spin");
+    }
+
+    /* Also before LVGL_Init, and for the same reason: the text masks want
+     * internal SRAM (the compositor reads them every frame while the overlay is
+     * up) and an unfragmented heap is the only place to get 52 KB of it. They
+     * fall back to PSRAM rather than failing. */
+    if (!Vinyl_Text_Init()) {
+        ESP_LOGE(MAIN_TAG, "text mask unavailable — metadata will not render");
     }
 
     LVGL_Init();
