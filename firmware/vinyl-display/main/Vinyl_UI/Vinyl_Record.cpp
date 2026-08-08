@@ -909,20 +909,37 @@ extern "C" bool Vinyl_Record_Init(void)
      * 15 KB band leaves precisely 120 â€” so a 120 KB reserve rejected the source
      * by a single byte and silently sent it to PSRAM, where the bilinear
      * sampler's four reads per pixel cost 78 ms/frame instead of ~20. */
-    /* 104 KB.
+    /* 84 KB, and this one is measured rather than inferred.
      *
-     * The history here is a sequence of near-misses, each of which silently
-     * cost the source its place in internal SRAM: at 120 KB the 240 px source
-     * missed by ~1 KB, at 112 KB the 224 px source missed by ~6 KB. Each time
-     * the fallback is invisible except as a performance number.
+     * Every previous value here was a guess dressed up as a budget, and each
+     * guess cost the source its place in internal SRAM by a few KB: 120 KB
+     * missed 240 px by ~1 KB, 112 KB missed 224 px by 729 bytes, 104 KB fit
+     * 216 px with room left over.
      *
-     * The floor is real but it is not 112: esp_wifi_init measured ~100 KB, and
-     * the two observed boot failures were at 53 KB and 19 KB remaining. 104
-     * keeps a genuine margin over the measured requirement while letting a
-     * 224 px source (98 KB) fit, and the log line above now says explicitly
-     * when and why the fallback happens rather than leaving it to be inferred
-     * from a frame time. */
-    const size_t INTERNAL_RESERVE = 104 * 1024;
+     * main.c now prints free internal RAM immediately before LVGL_Init and
+     * again after Vinyl_Net_Init has settled. On this build that is
+     * 96,175 -> 27,939 B, so everything after the record - LVGL's driver, the
+     * HTTP/WebSocket server, mDNS and esp_wifi_init together - costs 68 KB, not
+     * the ~110 KB this comment used to claim. The old figure came from reading
+     * two boot failures as "WiFi needs 110 KB" when what they actually showed
+     * was WiFi failing with 53 KB and 19 KB left.
+     *
+     * 96 KB, not 84. The measured 68 KB is what boot-time initialisation
+     * ALLOCATES; it is not the whole requirement. At an 84 KB reserve a 240 px
+     * source fit and the board booted cleanly, then WiFi could not stay
+     * associated - repeated "auth -> init" and "WiFi lost, reconnecting" -
+     * because esp_wifi's RX path allocates from internal RAM at RUNTIME as
+     * traffic arrives, and there was nothing left for it.
+     *
+     * So the floor is not a single number to be measured once at boot: it is
+     * boot allocation plus runtime headroom, and only the first half is
+     * observable from a heap print. 96 KB is the measured 68 plus ~28 KB, which
+     * is what the board was actually running with before this experiment and is
+     * known stable over hours.
+     *
+     * Re-run the two log lines in main.c after any change to what initialises
+     * here, but treat the result as a lower bound rather than a target. */
+    const size_t INTERNAL_RESERVE = 96 * 1024;
 
     /* Compare against TOTAL free internal, not the largest block: the largest
      * block is what the source needs to fit in, but what WiFi needs afterwards

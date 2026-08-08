@@ -1,27 +1,22 @@
-﻿Move the vignette bake to the PC, where the pixels already are
+﻿Measure the internal SRAM floor instead of guessing it; source 216 -> 224 px
 
-The display was doing work the host is strictly better at, and paying for it
-twice.
+The reserve that caps the art source has been a guess since the beginning, and
+every value was wrong in the same direction: 120 KB missed a 240 px source by
+~1 KB, 112 KB missed 224 px by 729 bytes, 104 KB fit 216 px with room to spare.
+Each miss silently dropped the source into PSRAM.
 
-Vinyl_Record_SetArt supersampled the vignette falloff 4x4 per pixel across the
-whole source and dithered the result - roughly 46k pixels times 16 float
-evaluations, on the same 240 MHz core that is the render bottleneck, on every
-track change. That is the visible stall behind a cover swap.
+main.c now prints free internal RAM immediately before LVGL_Init and again once
+Vinyl_Net_Init has settled. On this build: 96,175 -> 27,939 B, so LVGL, the
+HTTP/WebSocket server, mDNS and esp_wifi_init together ALLOCATE 68 KB - not the
+~110 KB the code assumed from misreading two old boot failures.
 
-The quality cost was worse than the time cost. Art reaching the device is
-ALREADY RGB565 and already dithered by the helper, so baking a vignette into it
-meant multiplying quantised values and then re-quantising them - a second
-8->5/6 bit drop applied to data that had one dither's worth of noise in it
-already. Detail the helper had been careful to preserve was being thrown away
-in the last step.
+But 68 KB is not the floor, and finding that out is the useful part. An 84 KB
+reserve let a 240 px source fit; it allocated cleanly, booted cleanly, and then
+WiFi could not stay associated - continuous "auth -> init" and "WiFi lost,
+reconnecting". esp_wifi allocates from internal RAM at RUNTIME as traffic
+arrives, so a source that fits at boot can still starve the radio minutes later.
+A clean boot proves nothing here; the test is whether the link survives.
 
-The helper now applies the same curve, with the same 4x4 supersampling, in
-64-bit float on full-precision RGB, BEFORE its single dither. Identical
-treatment, computed where it is exact and free. The device does a memcpy.
-
-The supersampling is not optional and is worth keeping in both places for the
-same reason: the source is upscaled ~2.2x by the rotation, so evaluating the
-falloff once per pixel bakes a staircase the upscale magnifies into visible
-concentric steps.
-
-29-31 FPS, up from 27-28, and one fewer quantisation in the whole path.
+Settled at a 96 KB reserve and a 224 px source: 30 FPS steady, no reconnects.
+The comments now say which number is measured, which is margin, and why raising
+this on the strength of a boot log is a mistake.

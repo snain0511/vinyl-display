@@ -1,4 +1,4 @@
-using System.Drawing;
+﻿using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
 using System.Net.WebSockets;
@@ -9,13 +9,13 @@ using Windows.Media.Control;
 namespace VinylHelper;
 
 /// <summary>
-/// Reads whatever Windows is playing (SMTC — catches YouTube Music, Spotify,
+/// Reads whatever Windows is playing (SMTC â€” catches YouTube Music, Spotify,
 /// browsers, anything that registers a media session) and pushes it to the
 /// vinyl display over WebSocket.
 ///
 /// Per docs/decisions.md: the ESP32 is the SERVER (#2), so this dials in and
 /// owns all reconnect logic. Album art is decoded and resized here and shipped
-/// as raw RGB565 (#3) at the full disc diameter (#5, revised) — the display
+/// as raw RGB565 (#3) at the full disc diameter (#5, revised) â€” the display
 /// does zero decoding.
 /// </summary>
 internal static class Program
@@ -39,7 +39,7 @@ internal static class Program
     // MUST equal VINYL_RECORD_SRC_D in the firmware's Vinyl_Record.h. The
     // firmware rejects a payload of the wrong length outright, so a mismatch
     // fails loudly rather than rendering garbage.
-    private const int ArtSize = 216;
+    private const int ArtSize = 224;
     private const int ArtBytes = ArtSize * ArtSize * 2;
 
     // Shortest side of the last SMTC thumbnail, set by TryGetArtAsync.
@@ -51,7 +51,7 @@ internal static class Program
     //
     // 640, not 400. The art source is resampled to VINYL_RECORD_SRC_D and then
     // upscaled ~2.2x onto the disc, so the source needs real detail to survive
-    // the round trip — and a thumbnail that merely CLEARS the disc diameter
+    // the round trip â€” and a thumbnail that merely CLEARS the disc diameter
     // does not. At 400 this threshold was the direct cause of "some album art
     // looks fine, some looks pixelated": tracks whose thumbnail happened to
     // land at 400-500 px skipped the 600 px iTunes cover and were visibly
@@ -114,7 +114,7 @@ internal static class Program
     }
     private static readonly TimeSpan ReconnectDelay = TimeSpan.FromSeconds(3);
 
-    /// 8x8 Bayer matrix, same one the firmware uses — see
+    /// 8x8 Bayer matrix, same one the firmware uses â€” see
     /// docs/handoff.md on RGB565 banding.
     private static readonly int[,] Bayer8 =
     {
@@ -214,7 +214,7 @@ internal static class Program
         //
         // Browser sessions (YouTube Music in particular, which is the primary
         // source here) report PlaybackStatus = Playing but never advance
-        // Position — sampling showed it stuck at its start value indefinitely.
+        // Position â€” sampling showed it stuck at its start value indefinitely.
         // The display cannot tell that apart from a genuinely stalled track, so
         // it either shows a progress ring pinned near zero for the whole song or,
         // worse, keeps re-anchoring its own interpolation to the stale value.
@@ -282,8 +282,8 @@ internal static class Program
                 (position, duration) = ReadTimeline(session.GetTimelineProperties());
 
                 // Trust the status flag. Browser sessions freeze Position at
-                // whatever it was when the track started — sampling showed
-                // Playing with a position stuck at 2:03 for ten seconds — so a
+                // whatever it was when the track started â€” sampling showed
+                // Playing with a position stuck at 2:03 for ten seconds â€” so a
                 // "position is advancing" heuristic reads a playing track as
                 // paused and is strictly worse than the flag itself.
                 playing = reportedPlaying;
@@ -310,7 +310,7 @@ internal static class Program
             // Extrapolate a frozen position from the wall clock.
             //
             // If SMTC keeps reporting the same Position while claiming to be
-            // Playing, it is not telling us where the track IS — it is telling
+            // Playing, it is not telling us where the track IS â€” it is telling
             // us where the track started. YouTube Music in a browser does
             // exactly this, and it is the primary source here, so without this
             // the progress ring sits near zero for an entire song.
@@ -336,7 +336,7 @@ internal static class Program
                 // started from while the estimate ran ahead of it in real time.
                 // Every genuine SMTC update then arrived hundreds or thousands
                 // of ms away from the number being broadcast, and the difference
-                // was sent to the display as a single discontinuous leap — the
+                // was sent to the display as a single discontinuous leap â€” the
                 // firmware log caught one of 53 seconds.
                 //
                 // Clearing positionFrozen here is what stops the estimate and
@@ -352,7 +352,7 @@ internal static class Program
                 // The window has to be longer than the interval between real
                 // SMTC updates, or a session that reports once a second gets
                 // misread as frozen in the gap between two perfectly good
-                // updates — and then the extrapolation fights the next one.
+                // updates â€” and then the extrapolation fights the next one.
                 // Measured on this machine, YouTube Music in Brave updates
                 // about once a second, so 700 ms was inside the normal gap and
                 // declared a freeze on a healthy session every time.
@@ -361,7 +361,7 @@ internal static class Program
                 // it fires the ring sits at the stale position, so a long delay
                 // reads on the panel as the progress being seconds behind.
                 if (!positionFrozen)
-                    Console.WriteLine("  position frozen — extrapolating from the clock");
+                    Console.WriteLine("  position frozen â€” extrapolating from the clock");
                 positionFrozen = true;
             }
 
@@ -369,7 +369,7 @@ internal static class Program
             //
             // This must not use the extrapolated value. The estimate advances
             // continuously by construction, so comparing it against lastSentMs
-            // is always true — the helper then sends at the full poll rate, and
+            // is always true â€” the helper then sends at the full poll rate, and
             // every send re-anchors the firmware's own interpolation. Two clocks
             // driving the same ring made it jump around instead of sweeping.
             //
@@ -390,7 +390,7 @@ internal static class Program
             var playStateChanged = lastSentPlaying != playing;
             // Heartbeat: browser sessions freeze Position, so the "moved" gate
             // above can stay false forever and nothing would ever be sent
-            // again — including the playing flag the spin depends on.
+            // again â€” including the playing flag the spin depends on.
             var heartbeatDue = (DateTime.UtcNow - lastSendAt) > TimeSpan.FromSeconds(1);
 
             if (trackChanged || positionMoved || playStateChanged || heartbeatDue)
@@ -452,7 +452,7 @@ internal static class Program
                 if (thumb is not null && LastThumbSide >= GoodThumbSide)
                 {
                     Console.WriteLine(
-                        $"    thumbnail is {LastThumbSide}px — good enough, skipping online lookup");
+                        $"    thumbnail is {LastThumbSide}px â€” good enough, skipping online lookup");
                     // Commit the track key BEFORE leaving the iteration.
                     //
                     // This `continue` used to jump past the assignment at the
@@ -524,7 +524,7 @@ internal static class Program
 
     /// <summary>
     /// Applies swipe commands coming back from the display. The display never
-    /// changes track itself — it asks, we act, and the next poll reports the
+    /// changes track itself â€” it asks, we act, and the next poll reports the
     /// result back, so the panel can never disagree with what is playing.
     /// </summary>
     private static async Task ReadCommandsAsync(
@@ -566,7 +566,7 @@ internal static class Program
 
     /// <summary>
     /// Pulls a usable position/duration pair out of SMTC's timeline. Sessions
-    /// are free to report garbage — live streams especially — so this never
+    /// are free to report garbage â€” live streams especially â€” so this never
     /// throws and never returns anything the firmware cannot divide by.
     /// </summary>
     private static (TimeSpan Position, TimeSpan Duration) ReadTimeline(
@@ -613,7 +613,7 @@ internal static class Program
                                             CancellationToken ct)
     {
         var json = JsonSerializer.SerializeToUtf8Bytes(payload);
-        // Serialised against the background cover upload — ClientWebSocket
+        // Serialised against the background cover upload â€” ClientWebSocket
         // permits only one send in flight, and interleaved frames corrupt the
         // stream.
         await SendLock.WaitAsync(ct);
@@ -663,7 +663,7 @@ internal static class Program
     /// <summary>
     /// Best available cover for the track.
     ///
-    /// SMTC thumbnails are tiny — 120x120 from YouTube Music — and upscaling
+    /// SMTC thumbnails are tiny â€” 120x120 from YouTube Music â€” and upscaling
     /// one 4x to fill a 480 px disc looks exactly as bad as it sounds. So the
     /// artwork is looked up on the iTunes Search API (public, no key) at native
     /// 600x600 first, and the SMTC thumbnail is only the fallback for tracks
@@ -714,8 +714,8 @@ internal static class Program
             // The 100x100 URL is a template: swap the size segment for a real
             // one.
             //
-            // 1200, back up from 600. The earlier reasoning — that 600 already
-            // oversamples a 480 px disc — was measuring the wrong target. The
+            // 1200, back up from 600. The earlier reasoning â€” that 600 already
+            // oversamples a 480 px disc â€” was measuring the wrong target. The
             // art is resampled to VINYL_RECORD_SRC_D (216), not to 480, and
             // then upscaled ~2.2x by the rotation, so what matters is how much
             // real detail survives into that small source. Downsampling 1200 to
@@ -749,7 +749,7 @@ internal static class Program
     /// <summary>
     /// SMTC hands thumbnails over as a stream, not a URL, so the bytes are read
     /// here, decoded, cropped square, scaled to the disc, and packed to RGB565
-    /// little-endian — byte-identical to what the firmware memcpys into its
+    /// little-endian â€” byte-identical to what the firmware memcpys into its
     /// canvas.
     /// </summary>
     private static async Task<byte[]?> TryGetArtAsync(
@@ -770,8 +770,8 @@ internal static class Program
             /* Reject the browser's own icon.
              *
              * During a track transition a browser session briefly hands SMTC
-             * the APPLICATION icon rather than album art — the Brave logo, in
-             * this case — and it arrives looking like a perfectly good
+             * the APPLICATION icon rather than album art â€” the Brave logo, in
+             * this case â€” and it arrives looking like a perfectly good
              * thumbnail. Two properties give it away, and both have to be
              * tested because either alone has false positives:
              *
@@ -782,7 +782,7 @@ internal static class Program
              * Left in, it is displayed as the cover for a moment on every
              * change, and worse it sets LastThumbSide, which can convince the
              * helper the thumbnail is good enough to skip the iTunes lookup
-             * entirely — so the wrong image sticks for the whole track. */
+             * entirely â€” so the wrong image sticks for the whole track. */
             if (LooksLikeAppIcon(source))
             {
                 Console.WriteLine(
@@ -897,7 +897,7 @@ internal static class Program
         // bicubic step.
         //
         // GDI+ bicubic samples a fixed small neighbourhood, so a single large
-        // reduction — 1200 -> 216 is 5.6x — simply misses most source pixels
+        // reduction â€” 1200 -> 216 is 5.6x â€” simply misses most source pixels
         // and aliases: fine detail in album art turns into speckle, which reads
         // on the panel as the image being low resolution. Halving is the case
         // where a bicubic kernel does cover the whole source area, so each step

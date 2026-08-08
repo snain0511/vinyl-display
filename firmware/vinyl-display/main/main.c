@@ -316,11 +316,29 @@ void app_main(void)
         ESP_LOGE(MAIN_TAG, "text mask unavailable — metadata will not render");
     }
 
+    /* How much internal SRAM does the rest of boot actually consume?
+     *
+     * The art source is capped by whatever must be left behind for WiFi, and
+     * that figure has only ever been an estimate (~110 KB, inferred from two
+     * boot failures). It decides the source diameter, so it is worth measuring
+     * rather than guessing: this prints free internal RAM here and again after
+     * everything is up, and the difference is the real budget. */
+    ESP_LOGW(MAIN_TAG, "internal free BEFORE lvgl/net: %u B",
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+
     LVGL_Init();
 /********************* Vinyl UI *********************/
     Vinyl_UI_Init();
     Vinyl_UI_SetCommandHandler(on_vinyl_cmd);
     Vinyl_Net_Init();
+
+    /* The other half of the measurement started above. Whatever is free here is
+     * headroom the source sprite could have taken; the difference between the
+     * two numbers is what LVGL, the WebSocket server and above all WiFi cost. */
+    vTaskDelay(pdMS_TO_TICKS(2000));   /* let WiFi finish its allocations */
+    ESP_LOGW(MAIN_TAG, "internal free AFTER lvgl/net: %u B (largest block %u B)",
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
 
     /* Core 1, away from LVGL and the RGB panel's bounce-buffer ISR on core 0.
      *

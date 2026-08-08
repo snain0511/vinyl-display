@@ -46,17 +46,22 @@ extern "C" {
  *
  * The treated art is box-filtered down to this size in Vinyl_UI.c.
  *
- * 216, the largest square that actually lands in INTERNAL SRAM.
+ * 224, in INTERNAL SRAM, and the ceiling here is WiFi rather than the heap.
  *
- * The budget is exact and unforgiving, and it is worth writing down because
- * three separate guesses missed it: 221,479 B free at init, minus the 15,360 B
- * band, minus the 106,496 B reserved for WiFi, leaves 99,623 B for the source.
- * 224 px needs 100,352 — short by 729 bytes. 216 px needs 93,312 and fits with
- * ~6 KB to spare.
+ * 221,471 B free at init, minus the 15,360 B band, minus the 96 KB reserve,
+ * leaves 107,807 B. 224 px needs 100,352 and fits; 232 px needs 107,648 and
+ * would fit by 159 bytes, which is not a margin.
  *
- * When it does not fit the fallback is silent and only shows up later as a
- * frame time, which is how 240 px sat in PSRAM unnoticed; Vinyl_Record_Init now
- * logs the arithmetic explicitly when it falls back.
+ * 240 px was tried and is the instructive failure: it allocated fine, booted
+ * fine, and then WiFi could not stay associated, dropping into a permanent
+ * "auth -> init / reconnecting" loop. esp_wifi allocates from internal RAM at
+ * runtime as traffic arrives, so a source that merely fits at boot can still
+ * starve the radio minutes later. Do not raise this on the strength of a clean
+ * boot alone - watch for reconnects.
+ *
+ * When it does not fit, the fallback to PSRAM is silent and shows up only as a
+ * frame time; Vinyl_Record_Init logs the arithmetic explicitly when that
+ * happens.
  *
  * It used to fall back to PSRAM because the reserve check demanded 120 KB be
  * left over, and 221 KB free minus the 115 KB source minus the 15 KB band
@@ -69,7 +74,7 @@ extern "C" {
  * aliasing. A bilinear sampler was written and measured to fix it directly and
  * was abandoned — see the comment at the pushRotateZoom call site — so the
  * remaining fix is to give nearest-neighbour more to work with. */
-#define VINYL_RECORD_SRC_D  216
+#define VINYL_RECORD_SRC_D  224
 
 /* Track-change dissolve, ms. The old cover mixes into the new one over this
  * long, one step per rendered frame. Long enough to read as a transition,
