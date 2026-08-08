@@ -711,6 +711,31 @@ internal static class Program
             ms.Position = 0;
 
             using var source = new Bitmap(ms);
+
+            /* Reject the browser's own icon.
+             *
+             * During a track transition a browser session briefly hands SMTC
+             * the APPLICATION icon rather than album art — the Brave logo, in
+             * this case — and it arrives looking like a perfectly good
+             * thumbnail. Two properties give it away, and both have to be
+             * tested because either alone has false positives:
+             *
+             *   - it carries real transparency, which album art never does
+             *     (JPEG cannot express it and covers are opaque anyway), and
+             *   - it is small and exactly square, the shape of an icon asset.
+             *
+             * Left in, it is displayed as the cover for a moment on every
+             * change, and worse it sets LastThumbSide, which can convince the
+             * helper the thumbnail is good enough to skip the iTunes lookup
+             * entirely — so the wrong image sticks for the whole track. */
+            if (LooksLikeAppIcon(source))
+            {
+                Console.WriteLine(
+                    $"    ignoring {source.Width}x{source.Height} app icon, not album art");
+                LastThumbSide = 0;
+                return null;
+            }
+
             // Size is logged because it decides whether the slow online lookup
             // is worth doing at all -- see LastThumbSide.
             LastThumbSide = Math.Min(source.Width, source.Height);
@@ -722,6 +747,33 @@ internal static class Program
             Console.WriteLine($"    art unavailable: {ex.Message}");
             return null;
         }
+    }
+
+    /// <summary>
+    /// True if this thumbnail is almost certainly an application icon rather
+    /// than album art.
+    ///
+    /// Requires BOTH signals, because each on its own misfires: plenty of real
+    /// covers are small and square, and a PNG cover can be stored in a format
+    /// that carries an unused alpha channel. An image that is small, exactly
+    /// square AND actually transparent at its corners is an icon.
+    /// </summary>
+    private static bool LooksLikeAppIcon(Bitmap bmp)
+    {
+        if (bmp.Width != bmp.Height) return false;
+        if (bmp.Width > 256) return false;
+        if (!Image.IsAlphaPixelFormat(bmp.PixelFormat)) return false;
+
+        // Sample the four corners. Icons are round or padded and leave these
+        // transparent; a cover fills its frame edge to edge.
+        var w = bmp.Width - 1;
+        var h = bmp.Height - 1;
+        var transparent = 0;
+        foreach (var (x, y) in new[] { (0, 0), (w, 0), (0, h), (w, h) })
+        {
+            if (bmp.GetPixel(x, y).A < 128) transparent++;
+        }
+        return transparent >= 3;
     }
 
     private static byte[] ToRgb565Disc(Bitmap source)

@@ -579,6 +579,17 @@ void Vinyl_UI_SetTrack(const vinyl_track_t *track)
         Vinyl_Text_Set(last_track.title, last_track.artist);
     }
 
+    /* A new title or artist means the ring must jump, not drift.
+     *
+     * SetPosition deliberately absorbs small disagreements so the ~1 Hz
+     * heartbeat cannot make the arc twitch, and it only re-anchors hard when
+     * the duration changes. Two tracks of the same length therefore left the
+     * ring interpolating from the PREVIOUS track's anchor, stranding it far
+     * ahead of or behind the new song. */
+    if (changed) {
+        Vinyl_Record_ResetPosition(track->position_ms, track->duration_ms);
+    }
+
     Vinyl_UI_SetPosition(track->position_ms, track->duration_ms);
     Vinyl_UI_SetPlaying(track->playing);
 

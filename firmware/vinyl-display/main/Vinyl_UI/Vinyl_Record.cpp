@@ -1463,8 +1463,14 @@ extern "C" void Vinyl_Record_SetPosition(uint32_t position_ms, uint32_t duration
      * anything past the threshold is a real event (a seek, a track change, a
      * session that started reporting properly) and is worth the snap. Half a
      * second is under a pixel of arc on a 480 px ring. */
+    /* A changed duration means a different track, so take the position as
+     * given. This is NOT sufficient on its own to catch a track change —
+     * two songs of the same length leave the duration identical and the ring
+     * then kept interpolating from the previous track's anchor, which is why
+     * it could sit wildly ahead or behind after a skip. Vinyl_UI calls
+     * Vinyl_Record_ResetPosition on the actual title/artist change. */
     if (duration_ms != pos_dur_ms) {
-        pos_base_ms = position_ms;          /* new track: take it as given */
+        pos_base_ms = position_ms;
         pos_dur_ms  = duration_ms;
         pos_at_us   = now;
         return;
@@ -1481,6 +1487,15 @@ extern "C" void Vinyl_Record_SetPosition(uint32_t position_ms, uint32_t duration
         pos_base_ms = position_ms;
         pos_at_us   = now;
     }
+}
+
+extern "C" void Vinyl_Record_ResetPosition(uint32_t position_ms, uint32_t duration_ms)
+{
+    /* Unconditional. A track change is a discontinuity, not a correction, so
+     * none of SetPosition's drift-absorbing logic applies. */
+    pos_base_ms = position_ms;
+    pos_dur_ms  = duration_ms;
+    pos_at_us   = esp_timer_get_time();
 }
 
 extern "C" void Vinyl_Record_SetPlaying(bool playing)

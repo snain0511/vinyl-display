@@ -1,0 +1,22 @@
+﻿Reset the ring on track change; stop showing the browser icon as album art
+
+Ring stranded after a skip. Vinyl_Record_SetPosition deliberately absorbs small
+disagreements so the ~1 Hz heartbeat cannot make the arc twitch, and it only
+re-anchored hard when the duration changed. Two tracks of the same length leave
+the duration identical, so the ring kept interpolating from the PREVIOUS track's
+anchor and sat far ahead of or behind the new song.
+
+A track change is a discontinuity, not a correction, so it gets its own entry
+point: Vinyl_Record_ResetPosition, called from Vinyl_UI_SetTrack on an actual
+title/artist change, which overwrites the anchor unconditionally.
+
+Brave logo as cover art. During a transition a browser session hands SMTC the
+APPLICATION icon instead of album art, and it arrives looking like a valid
+thumbnail. Worse than the momentary wrong image: it also set LastThumbSide,
+which can convince the helper the thumbnail is good enough to skip the iTunes
+lookup entirely, so the wrong picture sticks for the whole track.
+
+Rejected on two signals together - real transparency at the corners, plus small
+and exactly square. Both are required because either alone has false positives:
+plenty of real covers are small squares, and a PNG cover can carry an unused
+alpha channel. Rejection zeroes LastThumbSide so the online lookup still runs.

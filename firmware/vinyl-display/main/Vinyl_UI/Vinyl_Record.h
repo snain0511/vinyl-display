@@ -188,6 +188,14 @@ bool Vinyl_Record_MetaVisible(void);
  * `duration_ms == 0` (nothing playing / unknown length) hides the ring. */
 void Vinyl_Record_SetPosition(uint32_t position_ms, uint32_t duration_ms);
 
+/* Force the ring back to the reported position, discarding any interpolation.
+ *
+ * Called on a track change. The normal setter deliberately absorbs small
+ * disagreements so a heartbeat cannot make the ring jump, but a new track is
+ * not a disagreement — it is a discontinuity, and the ring must land on the new
+ * position immediately even if the old one happened to be nearby. */
+void Vinyl_Record_ResetPosition(uint32_t position_ms, uint32_t duration_ms);
+
 /* Whether the position should keep advancing between updates. The ring freezes
  * when paused rather than drifting past where the track actually is. */
 void Vinyl_Record_SetPlaying(bool playing);
