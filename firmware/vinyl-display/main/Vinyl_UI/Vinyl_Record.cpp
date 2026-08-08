@@ -662,6 +662,107 @@ void build_spans()
     }
 }
 
+/* ── Ring diagnostics ───────────────────────────────────────────────────────
+ *
+ * A 3x5 digit font, drawn by the compositor into the band like everything else.
+ * Deliberately not LVGL: the whole point is to observe the render path without
+ * involving the renderer that was removed from the panel, and a debug overlay
+ * that reintroduces a second writer would be its own bug.
+ *
+ * Bit 0 of each row byte is the LEFTMOST pixel. Glyphs for 0-9, ':' and 'm'-ish
+ * separators are all that is needed to print m:ss triples. */
+bool ring_debug = false;
+
+const uint8_t digit3x5[13][5] = {
+    {0x7,0x5,0x5,0x5,0x7}, /* 0 */
+    {0x2,0x6,0x2,0x2,0x7}, /* 1 */
+    {0x7,0x4,0x7,0x1,0x7}, /* 2 */
+    {0x7,0x4,0x7,0x4,0x7}, /* 3 */
+    {0x5,0x5,0x7,0x4,0x4}, /* 4 */
+    {0x7,0x1,0x7,0x4,0x7}, /* 5 */
+    {0x7,0x1,0x7,0x5,0x7}, /* 6 */
+    {0x7,0x4,0x4,0x4,0x4}, /* 7 */
+    {0x7,0x5,0x7,0x5,0x7}, /* 8 */
+    {0x7,0x5,0x7,0x4,0x7}, /* 9 */
+    {0x0,0x2,0x0,0x2,0x0}, /* : (10) */
+    {0x0,0x0,0x0,0x0,0x0}, /* space (11) */
+    {0x5,0x7,0x7,0x5,0x5}, /* m (12) */
+};
+
+/* Draw one 3x5 glyph, scaled 2x, into a band row range. Returns the x advance. */
+void dbg_glyph(uint16_t *band, int by, int first, int last,
+               int gx, int gy, int idx, uint16_t col)
+{
+    if (idx < 0 || idx > 12) return;
+    for (int r = 0; r < 5; r++) {
+        for (int sy = 0; sy < 2; sy++) {
+            const int y = gy + r * 2 + sy;
+            if (y < first || y > last) continue;
+            uint16_t *row = band + (size_t)(y - by) * VINYL_RECORD_D;
+            for (int cbit = 0; cbit < 3; cbit++) {
+                if (!(digit3x5[idx][r] & (1 << cbit))) continue;
+                for (int sx = 0; sx < 2; sx++) {
+                    const int x = gx + cbit * 2 + sx;
+                    if (x >= 0 && x < VINYL_RECORD_D) row[x] = col;
+                }
+            }
+        }
+    }
+}
+
+/* Print "m:ss" at (gx, gy). Returns the x after the last glyph. */
+int dbg_time(uint16_t *band, int by, int first, int last,
+             int gx, int gy, uint32_t ms, uint16_t col)
+{
+    const uint32_t total_s = ms / 1000;
+    const uint32_t mins = total_s / 60;
+    const uint32_t secs = total_s % 60;
+
+    dbg_glyph(band, by, first, last, gx, gy, (int)(mins % 10), col); gx += 8;
+    dbg_glyph(band, by, first, last, gx, gy, 10, col);               gx += 6;
+    dbg_glyph(band, by, first, last, gx, gy, (int)(secs / 10), col); gx += 8;
+    dbg_glyph(band, by, first, last, gx, gy, (int)(secs % 10), col); gx += 8;
+    return gx;
+}
+
+/* Overlay the ring's internal state. See Vinyl_Record_SetRingDebug. */
+void draw_ring_debug(uint16_t *band, int by, int first, int last)
+{
+    if (!ring_debug) return;
+
+    const int64_t now = esp_timer_get_time();
+    uint32_t shown = pos_base_ms;
+    if (pos_playing) {
+        const int64_t adv = (now - pos_at_us) / 1000;
+        if (adv > 0) shown += (uint32_t)adv;
+    }
+    if (pos_dur_ms && shown > pos_dur_ms) shown = pos_dur_ms;
+
+    const uint32_t age_s = (uint32_t)((now - pos_at_us) / 1000000);
+
+    /* White for what the ring is drawing, amber for what the PC last said, so
+     * a divergence between the two lines is visible at a glance. */
+    const uint16_t white = 0xFFFF;
+    const uint16_t amber = 0xFD20;
+    const uint16_t grey  = 0x8410;
+
+    int x = 150;
+    x = dbg_time(band, by, first, last, x, 92,  shown, white);
+    dbg_glyph(band, by, first, last, x + 4, 92, 11, white);
+
+    x = 150;
+    x = dbg_time(band, by, first, last, x, 108, pos_base_ms, amber);
+    dbg_glyph(band, by, first, last, x + 4, 108, 11, amber);
+
+    x = 150;
+    x = dbg_time(band, by, first, last, x, 124, pos_dur_ms, grey);
+
+    /* Age in seconds since the last report, as two digits. */
+    x += 10;
+    dbg_glyph(band, by, first, last, x, 124, (int)((age_s / 10) % 10), grey);
+    dbg_glyph(band, by, first, last, x + 8, 124, (int)(age_s % 10), grey);
+}
+
 /* Rotate one band of the disc from `src` into `dst`, bilinearly.
  *
  * `dst` is the band buffer, `by` its first panel row. The inverse transform
@@ -1383,6 +1484,9 @@ extern "C" void Vinyl_Record_Draw(float angle_deg)
             draw_ring_band(band, by, first, last, ring_sweep);
         }
 
+        /* Diagnostics last, so they sit over everything and stay legible. */
+        draw_ring_debug(band, by, first, last);
+
 
         const int64_t t1 = esp_timer_get_time();
 
@@ -1487,6 +1591,16 @@ extern "C" void Vinyl_Record_SetPosition(uint32_t position_ms, uint32_t duration
         pos_base_ms = position_ms;
         pos_at_us   = now;
     }
+}
+
+extern "C" void Vinyl_Record_SetRingDebug(bool on)
+{
+    ring_debug = on;
+}
+
+extern "C" bool Vinyl_Record_GetRingDebug(void)
+{
+    return ring_debug;
 }
 
 extern "C" void Vinyl_Record_ResetPosition(uint32_t position_ms, uint32_t duration_ms)

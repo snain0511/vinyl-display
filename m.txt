@@ -1,0 +1,33 @@
+﻿Send art at native source size; add on-panel ring diagnostics
+
+Art quality: the resample chain was the problem, not the pixel count.
+
+End to end the artwork was resampled four times and dithered twice: host
+600->480 with a Bayer dither, wire 450 KB, device box-filter 480->216 - which
+AVERAGES the host dither pattern, turning carefully placed noise into mud -
+then a second dither during the vignette bake, then a 216->480 nearest upscale
+every frame.
+
+The helper now resamples once, from the 600 px original straight to
+VINYL_RECORD_SRC_D, and dithers once at that final resolution. The firmware
+copies it to the record with no intermediate canvas, no round mask (the record
+already clips per row from its span table) and no downsample. Payload drops
+450 KB -> 91 KB, which is also most of the track-change latency.
+
+Ring diagnostics: on the panel, because that is where the bug is.
+
+The remaining progress-ring fault cannot be caught from the serial log. By the
+time a wrong arc is visible the explaining line has scrolled away, and the
+quantity that actually matters - what the ring is DRAWING versus what the PC
+last reported - exists only as the difference between two numbers that were
+never printed together.
+
+A vertical swipe now toggles an overlay showing the interpolated position
+(white), the last reported position (amber), the duration and the age of that
+report. Divergence between white and amber means the interpolation is at fault;
+the two agreeing while the arc looks wrong means the helper is sending bad data.
+That distinction is the entire point.
+
+Drawn by the compositor with a 3x5 bitmap font rather than by LVGL: a debug
+overlay that reintroduced a second writer to the framebuffer would be its own
+bug, and the thing being observed is the compositor.

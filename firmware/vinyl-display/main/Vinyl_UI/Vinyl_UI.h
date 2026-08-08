@@ -2,6 +2,7 @@
 
 #include "lvgl.h"
 #include "ST7701S.h"
+#include "Vinyl_Record.h"   /* VINYL_RECORD_SRC_D sizes the art payload */
 
 /* Disc geometry. The panel is round: 480x480 with the usable circle inscribed.
  * Album art fills the whole disc and rotates with it — there is no separate
@@ -10,8 +11,16 @@
 #define VINYL_DISC_D        480
 #define VINYL_CENTER        (VINYL_DISC_D / 2)
 
-/* Art is the disc: same diameter, RGB565, sent pre-resized by the PC helper. */
-#define VINYL_ART_D         VINYL_DISC_D
+/* Art arrives at the ROTATION SOURCE size, not the disc diameter.
+ *
+ * The helper resamples once, from the original straight to this, and dithers
+ * once at this resolution. It used to send 480 px and the firmware box-filtered
+ * it down — averaging the host's dither into mud, then re-dithering — which was
+ * the single biggest quality loss in the pipeline and also sent 5x the bytes.
+ *
+ * Defined in terms of VINYL_RECORD_SRC_D so the two cannot drift apart; the
+ * helper's ArtSize has to be changed to match by hand. */
+#define VINYL_ART_D         VINYL_RECORD_SRC_D
 #define VINYL_ART_PX        ((size_t)VINYL_ART_D * VINYL_ART_D)
 #define VINYL_ART_BYTES     (VINYL_ART_PX * sizeof(lv_color_t))
 

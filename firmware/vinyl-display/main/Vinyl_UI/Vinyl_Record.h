@@ -188,6 +188,27 @@ bool Vinyl_Record_MetaVisible(void);
  * `duration_ms == 0` (nothing playing / unknown length) hides the ring. */
 void Vinyl_Record_SetPosition(uint32_t position_ms, uint32_t duration_ms);
 
+/* On-panel diagnostics for the progress ring.
+ *
+ * The ring bug cannot be caught from the serial log: by the time a wrong
+ * position is visible, the log line that would explain it has scrolled past,
+ * and the interesting quantity — what the ring is showing versus what the PC
+ * last said — exists only as the difference between two numbers that are never
+ * printed together. This draws them on the disc instead, where they can be read
+ * at the moment the arc looks wrong.
+ *
+ * Shows, small, at the top of the disc:
+ *   pos  the interpolated position the ring is drawing, m:ss
+ *   rep  the last position the helper actually reported, m:ss
+ *   dur  the track length, m:ss
+ *   age  seconds since that report landed
+ *
+ * "pos" running away from "rep" means the interpolation is wrong; the two
+ * agreeing while the arc looks wrong means the helper is sending bad data. That
+ * distinction is the whole reason this exists. */
+void Vinyl_Record_SetRingDebug(bool on);
+bool Vinyl_Record_GetRingDebug(void);
+
 /* Force the ring back to the reported position, discarding any interpolation.
  *
  * Called on a track change. The normal setter deliberately absorbs small

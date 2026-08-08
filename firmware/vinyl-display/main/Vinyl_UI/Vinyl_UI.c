@@ -430,6 +430,18 @@ static void screen_event_cb(lv_event_t *e)
         if (cmd_cb) cmd_cb(dx > 0 ? VINYL_CMD_PREV : VINYL_CMD_NEXT);
         return;
     }
+
+    /* Vertical swipe toggles the ring diagnostics.
+     *
+     * On the panel rather than in the serial log because that is where the bug
+     * is: the interesting quantity is what the ring is DRAWING versus what the
+     * PC last reported, and those two numbers are only meaningful side by side
+     * at the moment the arc looks wrong. A gesture keeps it reachable without a
+     * rebuild when the fault shows up. */
+    if (ady > VINYL_SWIPE_MIN_PX && ady > adx) {
+        Vinyl_Record_SetRingDebug(!Vinyl_Record_GetRingDebug());
+        return;
+    }
     if (adx < VINYL_TAP_MAX_PX && ady < VINYL_TAP_MAX_PX) {
         /* Tapping while the name is up dismisses it, so metadata is never stuck
          * waiting out its dwell. The record owns the phase, so it is also the
@@ -614,6 +626,25 @@ void Vinyl_UI_SetAlbumArt(const uint8_t *rgb565, size_t len)
                  (unsigned)len, (unsigned)VINYL_ART_BYTES);
         return;
     }
+
+    /* Straight to the record. No canvas, no round mask, no downsample.
+     *
+     * The helper now sends art at exactly VINYL_RECORD_SRC_D, the size the
+     * rotation actually reads, so there is nothing left to resample here. That
+     * removes the worst quality loss in the whole path: the art used to arrive
+     * at 480 px already dithered to RGB565, and this function box-filtered it
+     * down to the source size — averaging a Bayer dither pattern, which turns
+     * carefully placed noise into mud — after which the vignette bake dithered
+     * it a second time.
+     *
+     * The round mask went with it. It existed to black the corners of a square
+     * canvas that was displayed as a disc; the record clips to the inscribed
+     * circle per row from its own span table, so the corners are never read. */
+    if (Vinyl_Record_Ready()) {
+        Vinyl_Record_SetArt((const uint16_t *)rgb565);
+        have_art = true;
+    }
+    return;
 
     /* The PC sends exactly the canvas format (RGB565 LE, LV_COLOR_DEPTH 16), so
      * this is a straight copy — no per-pixel conversion, per decision #3.

@@ -20,8 +20,26 @@ namespace VinylHelper;
 /// </summary>
 internal static class Program
 {
-    // Matches VINYL_ART_D / VINYL_ART_BYTES in the firmware header.
-    private const int ArtSize = 480;
+    // Art is sent at the RECORD'S ROTATION SOURCE SIZE, not the disc diameter.
+    //
+    // This was 480, and the firmware then box-filtered it down to the rotation
+    // source. End to end that was four resamples and two dithers: host
+    // 600->480 with a Bayer dither, device 480->216 (which AVERAGES the host's
+    // dither pattern back into mud), device re-dither during the vignette bake,
+    // then a 216->480 nearest upscale every frame.
+    //
+    // Resampling once, from the 600 px original straight to the size the
+    // renderer actually reads, and dithering once at that final resolution, is
+    // visibly sharper despite being a fifth of the bytes - the detail was being
+    // lost to repeated resampling, not to pixel count.
+    //
+    // It also cuts the payload 450 KB -> 91 KB, which is most of the
+    // track-change latency: that transfer is the slowest step in the path.
+    //
+    // MUST equal VINYL_RECORD_SRC_D in the firmware's Vinyl_Record.h. The
+    // firmware rejects a payload of the wrong length outright, so a mismatch
+    // fails loudly rather than rendering garbage.
+    private const int ArtSize = 216;
     private const int ArtBytes = ArtSize * ArtSize * 2;
 
     // Shortest side of the last SMTC thumbnail, set by TryGetArtAsync.
