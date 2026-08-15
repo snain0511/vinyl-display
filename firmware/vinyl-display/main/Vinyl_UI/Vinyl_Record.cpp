@@ -506,9 +506,8 @@ void draw_ring_band(uint16_t *band, int by, int first, int last, int32_t sweep)
      * of an atan2f per pixel. Scaled to keep the cross/dot products in integers
      * without overflowing: dx and dy are under 256, so 4096 leaves plenty of
      * headroom in int32. */
-    const float sweep_rad = (float)sweep * (6.28318531f / 4096.0f);
-    const int32_t sweep_dx = (int32_t)(sinf(sweep_rad) * 4096.0f);
-    const int32_t sweep_dy = (int32_t)(cosf(sweep_rad) * 4096.0f);
+    /* No sweep vector any more: each pixel derives its own angle and compares
+     * it to `sweep` directly. See the note at the comparison. */
 
     const int c = VINYL_RECORD_D / 2;
 
@@ -629,10 +628,35 @@ void draw_ring_band(uint16_t *band, int by, int first, int last, int32_t sweep)
                  * the half-turn ambiguity a cross product alone would have is
                  * resolved by also testing the dot product, so the comparison
                  * stays correct through a full 360 degree sweep. */
-                const int32_t cross = (int32_t)dx * sweep_dy - (int32_t)(-dy) * sweep_dx;
-                const int32_t dot   = (int32_t)dx * sweep_dx + (int32_t)(-dy) * sweep_dy;
-                const bool elapsed = (sweep <= 2048) ? (cross <= 0 && dot >= 0)
-                                                     : (cross <= 0 || dot >= 0);
+                /* CORRECTION to the note above: the cross/dot pair was wrong.
+                 *
+                 * Testing the pixel against the sweep's END ray and
+                 * disambiguating the half-turn with a dot product quietly
+                 * included the entire half-plane behind 12 o'clock whenever the
+                 * sweep was small — so early in a track the top-left of the
+                 * ring lit up as elapsed. It only looked correct near the
+                 * middle of a track, which is where it happened to be tested.
+                 *
+                 * The pixel's own angle is recovered instead, in the same
+                 * 0..4096 units as the sweep, and compared directly. Still no
+                 * atan2f: an octant approximation is accurate to ~0.3 degrees,
+                 * which is well under one pixel of arc at this radius. */
+                const int32_t pxq = dx, pyq = -dy;   /* y up, 0 = 12 o'clock */
+                int32_t turn;
+                {
+                    const int32_t ax = pxq < 0 ? -pxq : pxq;
+                    const int32_t ay = pyq < 0 ? -pyq : pyq;
+                    int32_t t;
+                    if (ax + ay == 0)      t = 0;
+                    else if (ax <= ay)     t = (ax * 512) / (ay + 1);
+                    else                   t = 1024 - (ay * 512) / (ax + 1);
+
+                    if (pxq >= 0 && pyq >= 0)  turn = t;            /* NE */
+                    else if (pxq >= 0)         turn = 2048 - t;     /* SE */
+                    else if (pyq < 0)          turn = 2048 + t;     /* SW */
+                    else                       turn = 4096 - t;     /* NW */
+                }
+                const bool elapsed = turn <= sweep;
 
                 const uint32_t opa = elapsed ? RING_OPA_ACT : RING_OPA_BG;
                 dst[x] = blend565(dst[x], 0xFFFF, (opa * (uint32_t)cov) >> 8);

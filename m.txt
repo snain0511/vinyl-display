@@ -1,0 +1,27 @@
+﻿Fix the panel glitching and the ring lighting up the wrong arc
+
+Two regressions, both from the scanline experiment.
+
+Glitching: CONFIG_LCD_RGB_RESTART_IN_VSYNC was left enabled. It is the right
+setting for no_fb mode, where a late band desynchronises the DMA permanently and
+restarting each VSYNC is the recovery path. With a PSRAM frame buffer it is
+actively harmful - the restart lands on a transfer that is still in flight, so
+the panel glitches every frame. Turned off; it goes back on at the same time as
+VINYL_SCANLINE_MODE, not before.
+
+Ring: the elapsed/remaining test was wrong, and wrong in a way that hid itself.
+It compared each pixel against the sweep's END ray with a cross product and
+disambiguated the half-turn with a dot product, which quietly included the
+entire half-plane behind 12 o'clock whenever the sweep was small. Early in a
+track the top-left of the ring lit up as elapsed; it only looked correct near
+the middle of a track, which is where it was tested.
+
+Each pixel now recovers its own angle in the same 0..4096 units as the sweep and
+compares directly. Still no atan2f - an octant approximation is accurate to
+~0.3 degrees, far under one pixel of arc at this radius - so the cost that made
+atan2f unusable does not come back.
+
+Worth recording, because it is not a bug: on a 15-minute YouTube video the ring
+is ~7% along and barely moves, which reads as "not working". The telemetry shows
+it tracking correctly (all keep, deltas under 350 ms). It is behaving; the
+content is just very long.

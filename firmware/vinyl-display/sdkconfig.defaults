@@ -103,12 +103,15 @@ CONFIG_I2C_SKIP_LEGACY_CONFLICT_CHECK=y
 # is reading and the monitor stays silent.
 CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y
 
-# Scanline (no_fb) mode.
+# RESTART_IN_VSYNC: OFF while VINYL_SCANLINE_MODE is 0.
 #
-# RESTART_IN_VSYNC is the recovery path for a band that arrives late: the driver
-# resynchronises the DMA at the next VSYNC instead of leaving the picture
-# permanently shifted, which is what a missed deadline costs in no_fb mode.
-CONFIG_LCD_RGB_RESTART_IN_VSYNC=y
+# It is the right setting for no_fb mode, where a late band desynchronises the
+# DMA permanently and restarting each VSYNC is the recovery path. With a PSRAM
+# frame buffer it is actively harmful: the restart lands on a transfer that is
+# still in flight, and the panel glitches every frame.
+#
+# Turn this back on at the same time as VINYL_SCANLINE_MODE, not before.
+# CONFIG_LCD_RGB_RESTART_IN_VSYNC is not set
 
 # ISR_IRAM_SAFE stays OFF, deliberately.
 #
