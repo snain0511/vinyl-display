@@ -1467,6 +1467,257 @@ extern "C" void Vinyl_Record_Draw(float angle_deg)
     vinyl_rec_us_push  = us_push;
 }
 
+/* ── Scanline compositor (no_fb mode) ───────────────────────────────────────
+ *
+ * The frame state is latched once per VSYNC and read by every band, so a frame
+ * cannot shear between bands drawn at different angles. Plain globals rather
+ * than a struct with a lock: the writer is the VSYNC callback and the readers
+ * are bounce-empty callbacks on the same core, never concurrent, and a lock in
+ * an ISR that must not miss a deadline is exactly what this mode cannot afford.
+ */
+namespace {
+
+/* Integer square root, because this side of the code runs in an ISR.
+ *
+ * The Xtensa FPU's registers are not saved on interrupt entry, so a single
+ * float operation inside the bounce-empty callback raises a coprocessor
+ * exception and panics the core. That is not a subtle failure - the board boot
+ * loops - but it is easy to walk into, because the same expressions are
+ * perfectly fine in the task-context version of this renderer.
+ *
+ * Newton's method, seeded by bit-width. Converges in 4-5 iterations for the
+ * radii used here and costs a few tens of cycles. */
+inline uint32_t isqrt32(uint32_t v)
+{
+    if (v == 0) return 0;
+    uint32_t x = v, y = (x + 1) >> 1;
+    while (y < x) { x = y; y = (x + v / x) >> 1; }
+    return x;
+}
+
+int32_t  frame_xs = 65536, frame_ys = 0;   /* 16.16 rotation step */
+int      frame_opa = 0;                    /* overlay opacity, 0..256 */
+int      frame_rise = 0;                   /* text rise, panel rows */
+int32_t  frame_sweep = -1;                 /* ring sweep, 0..4096 */
+int32_t  frame_sweep_dx = 0, frame_sweep_dy = 4096;
+
+}  // namespace
+
+extern "C" void Vinyl_Record_BeginFrame(float angle_deg)
+{
+    if (!ready) return;
+    current_angle = angle_deg;
+
+    /* Everything the bands need, computed once here so the per-band callback
+     * is pure arithmetic on values it cannot recompute differently. */
+    xfade_step();
+    meta_tick();
+
+    const float rad = angle_deg * 3.14159265358979f / 180.0f;
+    const float inv_zoom = (float)VINYL_RECORD_SRC_D / (float)VINYL_RECORD_D;
+    frame_xs = (int32_t)(cosf(rad) * inv_zoom * 65536.0f);
+    frame_ys = (int32_t)(sinf(rad) * inv_zoom * 65536.0f);
+
+    frame_opa  = meta_opa;
+    frame_rise = meta_rise;
+
+    frame_sweep = ring_sweep_now();
+    if (frame_sweep >= 0) {
+        const float sr = (float)frame_sweep * (6.28318531f / 4096.0f);
+        frame_sweep_dx = (int32_t)(sinf(sr) * 4096.0f);
+        frame_sweep_dy = (int32_t)(cosf(sr) * 4096.0f);
+    }
+}
+
+extern "C" IRAM_ATTR void Vinyl_Record_FillBand(uint16_t *dst, int y0, int rows)
+{
+    if (!ready) return;
+
+    const uint16_t *const src = (const uint16_t *)src_sprite->getBuffer();
+    if (src == nullptr) return;
+
+    const int c = VINYL_RECORD_D / 2;
+    const int32_t half_src = (VINYL_RECORD_SRC_D << 16) / 2;
+    const int32_t max_uv = (VINYL_RECORD_SRC_D - 1) << 16;
+    const int32_t spindle_r2 = SPINDLE_R * SPINDLE_R;
+
+    for (int r = 0; r < rows; r++) {
+        const int y = y0 + r;
+        uint16_t *out = dst + (size_t)r * VINYL_DISPLAY_D;
+
+        /* Outside the disc entirely: black the row and move on. The panel is
+         * round, so these pixels are behind the bezel, but they still have to
+         * be written — nothing else is going to. */
+        if (y < 0 || y >= VINYL_RECORD_D || row_x1[y] < row_x0[y]) {
+            memset(out, 0, (size_t)VINYL_DISPLAY_D * 2);
+            continue;
+        }
+
+        const int x0 = row_x0[y], x1 = row_x1[y];
+
+        /* Corners left of and right of the disc on this row. */
+        if (x0 > 0) memset(out, 0, (size_t)x0 * 2);
+        if (x1 < VINYL_DISPLAY_D - 1)
+            memset(out + x1 + 1, 0, (size_t)(VINYL_DISPLAY_D - 1 - x1) * 2);
+
+        const int dy = y - c;
+        int32_t u = half_src + (x0 - c) * frame_xs + dy * frame_ys;
+        int32_t v = half_src - (x0 - c) * frame_ys + dy * frame_xs;
+
+        /* Rotated art, nearest — the same sampler the framebuffer path uses,
+         * for the same reason (a hand-written bilinear measured 4x slower). */
+        for (int x = x0; x <= x1; x++, u += frame_xs, v -= frame_ys) {
+            if ((uint32_t)u > (uint32_t)max_uv ||
+                (uint32_t)v > (uint32_t)max_uv) {
+                out[x] = 0;
+                continue;
+            }
+            out[x] = src[((uint32_t)v >> 16) * VINYL_RECORD_SRC_D +
+                         ((uint32_t)u >> 16)];
+        }
+
+        /* Spindle hole.
+         *
+         * isqrt, not sqrtf: this runs in the bounce-empty ISR, and the Xtensa
+         * FPU is not saved across interrupt entry. Any float operation here
+         * raises a coprocessor exception and panics the core - which it did,
+         * on the first flash of this path. Everything in this function is
+         * integer for that reason; the per-frame float work (sin/cos of the
+         * angle, the sweep vector) is done once in Vinyl_Record_BeginFrame,
+         * which runs in the VSYNC callback... also an ISR, so that had to move
+         * too. See the note there. */
+        const int dy2 = dy * dy;
+        if (dy2 < spindle_r2) {
+            const int half = isqrt32((uint32_t)(spindle_r2 - dy2));
+            int sa = c - half, sb = c + half;
+            if (sa < x0) sa = x0;
+            if (sb > x1) sb = x1;
+            for (int x = sa; x <= sb; x++) out[x] = 0;
+        }
+
+        /* Scrim, then text — same order and same maths as the band path. */
+        if (frame_opa > 0) {
+            const int from_bottom = VINYL_RECORD_D - 1 - y;
+            if (from_bottom < VINYL_SCRIM_H) {
+                const uint32_t base = scrim_keep[from_bottom];
+                const uint32_t k_row =
+                    VIG_ONE - (((VIG_ONE - base) * (uint32_t)frame_opa) >> 8);
+                if (k_row < VIG_ONE) {
+                    const uint8_t *bayer_row = bayer8[y & 7];
+                    for (int x = x0; x <= x1; x++) {
+                        const uint16_t p = out[x];
+                        const uint32_t th = bayer_row[x & 7];
+                        uint32_t rr = (((p >> 11) & 0x1F) * k_row + (th << 6)) >> 12;
+                        uint32_t gg = (((p >>  5) & 0x3F) * k_row + (th << 6)) >> 12;
+                        uint32_t bb = (( p        & 0x1F) * k_row + (th << 6)) >> 12;
+                        if (rr > 31) rr = 31;
+                        if (gg > 63) gg = 63;
+                        if (bb > 31) bb = 31;
+                        out[x] = (uint16_t)((rr << 11) | (gg << 5) | bb);
+                    }
+                }
+            }
+
+            const vinyl_text_mask_t *tm = Vinyl_Text_Get();
+            if (tm != nullptr && tm->ready && tm->alpha != nullptr) {
+                const int my = y - VINYL_TEXT_Y0 - frame_rise;
+                if (my >= 0 && my < VINYL_TEXT_H) {
+                    int mx0 = tm->row_x0[my], mx1 = tm->row_x1[my];
+                    if (mx1 >= mx0) {
+                        if (mx0 < x0) mx0 = x0;
+                        if (mx1 > x1) mx1 = x1;
+                        const uint16_t col = (my >= TEXT_ARTIST_MASK_ROW)
+                                           ? TEXT_COL_ARTIST : TEXT_COL_TITLE;
+                        const uint8_t *mrow = tm->alpha + (size_t)my * VINYL_TEXT_W;
+                        for (int x = mx0; x <= mx1; x++) {
+                            const uint32_t a = mrow[x];
+                            if (a == 0) continue;
+                            out[x] = blend565(out[x], col,
+                                              (a * (uint32_t)frame_opa) >> 8);
+                        }
+                    }
+                }
+            }
+        }
+
+        /* Progress ring. */
+        if (frame_sweep >= 0) {
+            const int32_t r2_out_f2 = (RING_R_OUT + 1) * (RING_R_OUT + 1);
+            const int32_t r2_sh_f2  = (RING_R_IN - 2) * (RING_R_IN - 2);
+            const int32_t r2_core_out = (RING_R_OUT - 1) * (RING_R_OUT - 1);
+            const int32_t r2_core_in  = (RING_R_IN + 1) * (RING_R_IN + 1);
+            const int32_t r2_in = RING_R_IN * RING_R_IN;
+
+            if (dy2 <= r2_out_f2) {
+                const int half_out = (int)isqrt32((uint32_t)(r2_out_f2 - dy2)) + 1;
+                const int half_sh  = (dy2 < r2_sh_f2)
+                                   ? (int)isqrt32((uint32_t)(r2_sh_f2 - dy2)) - 1 : -1;
+                for (int side = 0; side < 2; side++) {
+                    int xa, xb;
+                    if (half_sh < 0) {
+                        if (side == 1) break;
+                        xa = c - half_out; xb = c + half_out;
+                    } else if (side == 0) {
+                        xa = c - half_out; xb = c - half_sh;
+                    } else {
+                        xa = c + half_sh;  xb = c + half_out;
+                    }
+                    if (xa < x0) xa = x0;
+                    if (xb > x1) xb = x1;
+
+                    for (int x = xa; x <= xb; x++) {
+                        const int dx = x - c;
+                        const int32_t r2 = dx * dx + dy2;
+                        if (r2 > r2_out_f2 || r2 < r2_sh_f2) continue;
+
+                        /* Coverage in 8.8 fixed point. The radius is carried at
+                         * 256x so the one-pixel feather has 256 steps across
+                         * it, which is the same resolution the float version
+                         * had and well beyond what RGB565 can show. */
+                        int cov;
+                        if (r2 <= r2_core_out && r2 >= r2_core_in) {
+                            cov = 256;
+                        } else {
+                            const int32_t r256 = (int32_t)isqrt32((uint32_t)r2 << 16);
+                            cov = 256;
+                            if (r256 > (RING_R_OUT - 1) * 256)
+                                cov = RING_R_OUT * 256 - r256;
+                            else if (r256 < (RING_R_IN + 1) * 256)
+                                cov = r256 - RING_R_IN * 256;
+                            if (cov > 256) cov = 256;
+                        }
+
+                        if (cov <= 0) {
+                            const int32_t r256 = (int32_t)isqrt32((uint32_t)r2 << 16);
+                            int scov = r256 - (RING_R_IN - 1) * 256;
+                            if (scov > 256) scov = 256;
+                            if (scov > 0) {
+                                out[x] = blend565(out[x], 0x0000,
+                                    (RING_OPA_SHADOW * (uint32_t)scov) >> 8);
+                            }
+                            continue;
+                        }
+                        if (r2 < r2_in) {
+                            out[x] = blend565(out[x], 0x0000, RING_OPA_SHADOW);
+                            continue;
+                        }
+
+                        const int32_t cross =
+                            (int32_t)dx * frame_sweep_dy - (int32_t)(-dy) * frame_sweep_dx;
+                        const int32_t dot =
+                            (int32_t)dx * frame_sweep_dx + (int32_t)(-dy) * frame_sweep_dy;
+                        const bool elapsed = (frame_sweep <= 2048)
+                                           ? (cross <= 0 && dot >= 0)
+                                           : (cross <= 0 || dot >= 0);
+                        const uint32_t opa = elapsed ? RING_OPA_ACT : RING_OPA_BG;
+                        out[x] = blend565(out[x], 0xFFFF, (opa * (uint32_t)cov) >> 8);
+                    }
+                }
+            }
+        }
+    }
+}
+
 extern "C" float Vinyl_Record_GetAngle(void)
 {
     return current_angle;

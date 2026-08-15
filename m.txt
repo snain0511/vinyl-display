@@ -1,22 +1,43 @@
-﻿Measure the internal SRAM floor instead of guessing it; source 216 -> 224 px
+﻿Steal three ideas from FluentFlyout; park scanline mode as not-working
 
-The reserve that caps the art source has been a guess since the beginning, and
-every value was wrong in the same direction: 120 KB missed a 240 px source by
-~1 KB, 112 KB missed 224 px by 729 bytes, 104 KB fit 216 px with room to spare.
-Each miss silently dropped the source into PSRAM.
+FluentFlyout reads the same SMTC API this helper does, so it is not a faster
+transport and has no art source we lack. What it does better is never waiting on
+a network lookup, and three of its techniques are worth having.
 
-main.c now prints free internal RAM immediately before LVGL_Init and again once
-Vinyl_Net_Init has settled. On this build: 96,175 -> 27,939 B, so LVGL, the
-HTTP/WebSocket server, mDNS and esp_wifi_init together ALLOCATE 68 KB - not the
-~110 KB the code assumed from misreading two old boot failures.
+1. Decode at target size. BitmapHelper sets DecodePixelWidth so WIC scales
+   DURING decode. Ported as DecodeAtSize: a 1200x1200 cover is never
+   materialised at full size just to be resampled down - the old path decoded
+   1.4M pixels to keep 50k. This is what makes fetching 1200px covers
+   affordable. Needs UseWPF for BitmapDecoder; System.Drawing has no equivalent.
 
-But 68 KB is not the floor, and finding that out is the useful part. An 84 KB
-reserve let a 240 px source fit; it allocated cleanly, booted cleanly, and then
-WiFi could not stay associated - continuous "auth -> init" and "WiFi lost,
-reconnecting". esp_wifi allocates from internal RAM at RUNTIME as traffic
-arrives, so a source that fits at boot can still starve the radio minutes later.
-A clean boot proves nothing here; the test is whether the link survives.
+2. Hash the thumbnail bytes, not the metadata. GetStableThumbnailHash keys the
+   cache on content, so every track on an album shares one entry and a
+   differently-titled remix with identical art is a hit. Also catches what a
+   string key cannot: the same title from a different source with genuinely
+   different art. The true dimensions are recorded alongside, because a cache
+   hit skips the decode that would otherwise measure them and the size decides
+   whether the online lookup runs.
 
-Settled at a 96 KB reserve and a 224 px source: 30 FPS steady, no reconnects.
-The comments now say which number is measured, which is margin, and why raising
-this on the strength of a boot log is a mistake.
+3. Real LRU. The cache was capped but never promoted on hit, so eviction ran in
+   insertion order - a cover played constantly was dropped ahead of one fetched
+   recently and never played again.
+
+Plus the thing FluentFlyout cannot do, because it has no notion of "next":
+prefetch by ALBUM. iTunes returns one artwork URL per album, so one lookup while
+a track plays warms every other track on that record. A skip within an album
+becomes a cache hit instead of a 3-4 second wait, which is the actual latency
+the display shows.
+
+Also: the app-icon test moved onto the pre-decode probe, since DecodeAtSize
+converts to Bgr24 and drops the alpha channel the heuristic depends on.
+
+SCANLINE MODE IS OFF AND DOES NOT WORK. The compositor and panel plumbing are
+complete - Vinyl_Record_FillBand is integer-only (isqrt32, 8.8 fixed-point
+coverage) precisely because of this - but both callbacks run in ISR context,
+where the Xtensa FPU registers are not saved. Vinyl_Record_BeginFrame still
+calls sinf/cosf from the VSYNC callback and panics the core with a coprocessor
+exception; the board boot loops. The fix is to move that work into the render
+task and have the ISR only read what it produced. Left in place behind
+VINYL_SCANLINE_MODE=0 with the diagnosis in the header.
+
+Board is back on the framebuffer path at 31.4 FPS.

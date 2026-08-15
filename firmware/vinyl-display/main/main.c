@@ -187,7 +187,19 @@ static void Vinyl_Render_Task(void *arg)
         /* Draw even while paused: the panel still needs the record present, and
          * a static redraw is the same cost as a moving one. */
         const int64_t t0 = esp_timer_get_time();
+#if VINYL_SCANLINE_MODE
+        /* Nothing to draw here. The panel pulls each band as it scans it, so
+         * this task's only job is to advance the angle the scan will use — the
+         * compositing happens in the bounce-empty callback.
+         *
+         * The loop still runs at the same cadence because the angle must
+         * advance smoothly off the wall clock; it simply costs almost nothing
+         * now. */
+        extern volatile float vinyl_scanline_angle;
+        vinyl_scanline_angle = angle;
+#else
         Vinyl_Record_Draw(angle);
+#endif
         const uint32_t draw_us = (uint32_t)(esp_timer_get_time() - t0);
         draw_us_total += draw_us;
         frames++;

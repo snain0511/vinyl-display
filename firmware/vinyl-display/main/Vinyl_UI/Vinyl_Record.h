@@ -240,6 +240,40 @@ void Vinyl_Record_DumpFrame(void);
  * render loop; cost is independent of the angle value. */
 void Vinyl_Record_Draw(float angle_deg);
 
+/* ── Scanline mode (no_fb) ──────────────────────────────────────────────────
+ *
+ * Fill `dst` with rows [y0, y0+rows) of the finished frame: rotated art,
+ * vignette, scrim, text and progress ring, already composited.
+ *
+ * This is the on_bounce_empty path. In that mode the RGB driver allocates no
+ * frame buffer at all — it calls back for each band as the panel scans it out,
+ * and whatever this writes is clocked straight to the glass.
+ *
+ * Why it is worth the trouble: the framebuffer path writes every pixel to PSRAM
+ * and the bounce ISR immediately reads it back, so each frame crosses the
+ * external bus twice, continuously, whether or not anything changed. That
+ * traffic is the reason the art source had to be squeezed into internal SRAM
+ * and why 480 px sources ran at 14 FPS. Compositing directly into the bounce
+ * buffer removes the write, the read-back and the 450 KB buffer.
+ *
+ * HARD REAL-TIME. The panel does not wait. If this cannot fill a band before
+ * the scan reaches it, the DMA desynchronises from the output and the image is
+ * PERMANENTLY shifted, not merely late — recovery needs
+ * CONFIG_LCD_RGB_RESTART_IN_VSYNC or an explicit esp_lcd_rgb_panel_restart().
+ * Everything in here is therefore bounded work with no locks, no allocation and
+ * no PSRAM reads on the hot path.
+ *
+ * Runs in ISR context. */
+void Vinyl_Record_FillBand(uint16_t *dst, int y0, int rows);
+
+/* Latch the angle and overlay state for the frame about to be scanned.
+ *
+ * Called once per VSYNC, not per band: every band of a frame must composite
+ * against the same angle, or the disc shears horizontally where two bands meet.
+ * This is the scanline equivalent of the once-per-frame work Vinyl_Record_Draw
+ * does at the top of its band loop. */
+void Vinyl_Record_BeginFrame(float angle_deg);
+
 float Vinyl_Record_GetAngle(void);
 bool  Vinyl_Record_Ready(void);
 

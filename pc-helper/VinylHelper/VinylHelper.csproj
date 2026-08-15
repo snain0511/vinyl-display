@@ -13,6 +13,11 @@
     <InvariantGlobalization>true</InvariantGlobalization>
     <!-- System.Drawing.Common is Windows-only by design here; we are Windows-only. -->
     <UseWindowsForms>false</UseWindowsForms>
+    <!-- WPF, for WIC only. Nothing here draws a window: BitmapDecoder is the
+         one API on Windows that can scale an image DURING decode, so a
+         1200x1200 cover never has to be materialised at full size just to be
+         resampled down. System.Drawing has no equivalent. -->
+    <UseWPF>true</UseWPF>
   </PropertyGroup>
 
   <ItemGroup>

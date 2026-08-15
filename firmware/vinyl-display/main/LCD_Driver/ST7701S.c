@@ -1,4 +1,7 @@
 #include "ST7701S.h"
+#if VINYL_SCANLINE_MODE
+#include "Vinyl_Record.h"   /* the scanline compositor this panel pulls from */
+#endif
 
 #define SPI_WriteComm(cmd) ST7701S_WriteCommand(St7701S_handle, cmd)
 #define SPI_WriteData(data) ST7701S_WriteData(St7701S_handle, data)
@@ -405,6 +408,15 @@ SemaphoreHandle_t sem_gui_ready;
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 
+#if VINYL_SCANLINE_MODE
+/* Angle for the frame currently being scanned out.
+ *
+ * Written by the render task, read by the VSYNC ISR. A plain float is safe
+ * here: it is 32-bit aligned so a torn read is impossible, and a frame's worth
+ * of staleness is invisible on a disc turning at 14 deg/s. */
+volatile float vinyl_scanline_angle = 0.0f;
+#endif
+
 static bool example_on_vsync_event(esp_lcd_panel_handle_t panel, const esp_lcd_rgb_panel_event_data_t *event_data, void *user_data)
 {
     BaseType_t high_task_awoken = pdFALSE;
@@ -413,8 +425,35 @@ static bool example_on_vsync_event(esp_lcd_panel_handle_t panel, const esp_lcd_r
         xSemaphoreGiveFromISR(sem_vsync_end, &high_task_awoken);
     }
 #endif
+#if VINYL_SCANLINE_MODE
+    /* Latch the frame's angle and overlay state here, at the top of the scan.
+     *
+     * Every band composited between this VSYNC and the next must use the same
+     * values or the disc shears where two bands meet, so the state cannot be
+     * sampled inside the per-band callback. */
+    Vinyl_Record_BeginFrame(vinyl_scanline_angle);
+#endif
     return high_task_awoken == pdTRUE;
 }
+
+#if VINYL_SCANLINE_MODE
+/* The panel wants the next band. Composite it straight into the buffer being
+ * clocked out — there is no frame buffer to read from.
+ *
+ * HARD DEADLINE: if this returns late the DMA desynchronises from the output
+ * and the image shifts permanently. Vinyl_Record_FillBand is written to that
+ * constraint — bounded work, no locks, no allocation, no PSRAM on the hot
+ * path. */
+static IRAM_ATTR bool vinyl_on_bounce_empty(esp_lcd_panel_handle_t panel,
+                                            void *bounce_buf, int pos_px,
+                                            int len_bytes, void *user_data)
+{
+    Vinyl_Record_FillBand((uint16_t *)bounce_buf,
+                          pos_px / EXAMPLE_LCD_H_RES,
+                          VINYL_SCANLINE_ROWS);
+    return false;
+}
+#endif
 
 esp_lcd_panel_handle_t panel_handle = NULL;
 void LCD_Init(void)
@@ -439,9 +478,26 @@ void LCD_Init(void)
     esp_lcd_rgb_panel_config_t panel_config = {
         .data_width = 16, // RGB565 in parallel mode, thus 16bit in width
         .psram_trans_align = 64,
+#if VINYL_SCANLINE_MODE
+        /* No frame buffer at all — see Vinyl_Record_FillBand.
+         *
+         * The driver allocates only the two bounce buffers and calls
+         * on_bounce_empty for each band as the panel scans it, so the record is
+         * composited straight into the buffer being clocked out. That removes
+         * the 450 KB PSRAM frame buffer, the write into it, and the bounce
+         * ISR's read back out of it — every frame used to cross the external
+         * bus twice, continuously, which is the traffic that forced the art
+         * source into internal SRAM and capped it at 224 px.
+         *
+         * 16 rows, matching the band height the old path composited at, so the
+         * per-call working set is unchanged. */
+        .num_fbs = 0,
+        .bounce_buffer_size_px = VINYL_SCANLINE_ROWS * EXAMPLE_LCD_H_RES,
+#else
         .num_fbs = EXAMPLE_LCD_NUM_FB,
 #if CONFIG_EXAMPLE_USE_BOUNCE_BUFFER
         .bounce_buffer_size_px = 10 * EXAMPLE_LCD_H_RES,
+#endif
 #endif
         .clk_src = LCD_CLK_SRC_DEFAULT,
         .disp_gpio_num = EXAMPLE_PIN_NUM_DISP_EN,
@@ -479,13 +535,20 @@ void LCD_Init(void)
             .vsync_pulse_width = 2,
             .flags.pclk_active_neg = false,
         },
+#if VINYL_SCANLINE_MODE
+        .flags.no_fb = true,
+#else
         .flags.fb_in_psram = true, // allocate frame buffer in PSRAM
+#endif
     };
     ESP_ERROR_CHECK(esp_lcd_new_rgb_panel(&panel_config, &panel_handle));
 
     ESP_LOGI(LCD_TAG, "Register event callbacks");
     esp_lcd_rgb_panel_event_callbacks_t cbs = {
         .on_vsync = example_on_vsync_event,
+#if VINYL_SCANLINE_MODE
+        .on_bounce_empty = vinyl_on_bounce_empty,
+#endif
     };
     ESP_ERROR_CHECK(esp_lcd_rgb_panel_register_event_callbacks(panel_handle, &cbs, &disp_drv));
 

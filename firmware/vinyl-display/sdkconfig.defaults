@@ -1,11 +1,11 @@
-CONFIG_LV_MEM_CUSTOM=y
+﻿CONFIG_LV_MEM_CUSTOM=y
 CONFIG_LV_MEMCPY_MEMSET_STD=y
 CONFIG_LV_USE_USER_DATA=y
 CONFIG_LV_USE_CHART=y
 # LVGL's FPS overlay: OFF.
 #
 # It aligns bottom-right by default and drew a small opaque panel at
-# (409,438)-(479,479) about three times a second — directly on the disc's rim.
+# (409,438)-(479,479) about three times a second â€” directly on the disc's rim.
 # With the record compositing the whole frame that patch is a second writer,
 # and it showed on the panel as a discoloured arc around the circumference that
 # looked exactly like a rendering bug in the progress ring. It also kept the
@@ -25,12 +25,12 @@ CONFIG_ESP32S3_DEFAULT_CPU_FREQ_240=y
 CONFIG_ESP32S3_DEFAULT_CPU_FREQ_MHZ=240
 
 # ---------------------------------------------------------------------------
-# Performance. This panel is PSRAM-bandwidth bound (see docs/handoff.md §4),
+# Performance. This panel is PSRAM-bandwidth bound (see docs/handoff.md Â§4),
 # so these are ordered by how much they actually move FPS.
 # ---------------------------------------------------------------------------
 
 # Build the whole app -O2 instead of -Og. The stock example ships at
-# COMPILER_OPTIMIZATION_DEBUG, which leaves LVGL's blend loops unoptimised —
+# COMPILER_OPTIMIZATION_DEBUG, which leaves LVGL's blend loops unoptimised â€”
 # this is the single largest win available and costs nothing but binary size.
 CONFIG_COMPILER_OPTIMIZATION_PERF=y
 
@@ -60,7 +60,7 @@ CONFIG_LV_SHADOW_CACHE_SIZE=0
 # stalls the CPU fetching those loops over the external bus, which is what made
 # the spin jagged; Espressif recommend this for exactly that symptom.
 #
-# This only fits because Bluetooth is now off below — BT owned all 16 KB of
+# This only fits because Bluetooth is now off below â€” BT owned all 16 KB of
 # IRAM and the link overflowed with it enabled.
 CONFIG_LV_ATTRIBUTE_FAST_MEM_USE_IRAM=y
 CONFIG_LV_MEM_BUF_MAX_NUM=24
@@ -68,10 +68,10 @@ CONFIG_LV_MEM_BUF_MAX_NUM=24
 # Bluetooth off. The Waveshare demo enabled it for a wireless-scan page this UI
 # does not have; Wireless.c and LVGL_Example.c are no longer built, so nothing
 # references the BLE APIs. Frees the IRAM the rotation needs, plus ~60 KB DRAM.
-# WiFi stays on — M3 depends on it.
+# WiFi stays on â€” M3 depends on it.
 # CONFIG_BT_ENABLED is not set
 
-# WebSocket support in esp_http_server — off by default, M3 needs it.
+# WebSocket support in esp_http_server â€” off by default, M3 needs it.
 CONFIG_HTTPD_WS_SUPPORT=y
 
 # Allow the legacy I2C driver to coexist with the new one.
@@ -89,16 +89,41 @@ CONFIG_HTTPD_WS_SUPPORT=y
 # ST7701's reset/CS hang off the TCA9554 expander, which Bus_RGB cannot drive),
 # so the new driver is linked but never initialised.
 #
-# The alternative is migrating four working sensor drivers to i2c_master.h —
+# The alternative is migrating four working sensor drivers to i2c_master.h â€”
 # real risk against proven code, for no functional gain.
 CONFIG_I2C_SKIP_LEGACY_CONFLICT_CHECK=y
 
 # WiFi credentials live in sdkconfig.defaults.local, which is NOT tracked by
 # git. Copy sdkconfig.defaults.local.example and fill it in. ESP-IDF merges any
 # sdkconfig.defaults.* automatically, so the build picks it up with no extra
-# flags — and the password never enters the repo history.
+# flags â€” and the password never enters the repo history.
 
 # Route the console over native USB. The 2.8C enumerates as a USB Serial Device
 # (USB-CDC), not a UART bridge, so the default UART0 console goes to pins nobody
 # is reading and the monitor stays silent.
 CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y
+
+# Scanline (no_fb) mode.
+#
+# RESTART_IN_VSYNC is the recovery path for a band that arrives late: the driver
+# resynchronises the DMA at the next VSYNC instead of leaving the picture
+# permanently shifted, which is what a missed deadline costs in no_fb mode.
+CONFIG_LCD_RGB_RESTART_IN_VSYNC=y
+
+# ISR_IRAM_SAFE stays OFF, deliberately.
+#
+# It would be the right thing for a hard-deadline callback - it keeps the ISR
+# out of flash so a cache miss cannot delay it. But it is all-or-nothing: the
+# driver asserts at init that EVERY registered callback is in IRAM
+# ("on_vsync callback not in IRAM", boot loop), and it requires everything the
+# callback touches to be IRAM-safe too.
+#
+# The scanline compositor cannot meet that. It calls sqrtf from libm and reads
+# the album art out of a PSRAM sprite; both are flash/PSRAM accesses by nature.
+# Making it IRAM-safe would mean a fixed-point sqrt and the art source pinned in
+# internal RAM, which is the constraint this whole change exists to escape.
+#
+# So the deadline is met by keeping the per-band work small rather than by
+# guaranteeing the ISR never stalls, and RESTART_IN_VSYNC above covers the case
+# where that is not enough.
+# CONFIG_LCD_RGB_ISR_IRAM_SAFE is not set

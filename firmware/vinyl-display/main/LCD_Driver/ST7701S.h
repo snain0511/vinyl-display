@@ -60,7 +60,48 @@
 #define EXAMPLE_LCD_NUM_FB             2
 #else
 #define EXAMPLE_LCD_NUM_FB             1
-#endif 
+#endif
+
+/* ── Scanline mode ──────────────────────────────────────────────────────────
+ *
+ * 1: no frame buffer. The RGB driver allocates only its two bounce buffers and
+ * calls back for each band as the panel scans it; the record composites
+ * directly into the buffer being clocked out (Vinyl_Record_FillBand).
+ *
+ * 0: the original path — composite into a band sprite, push it into a 450 KB
+ * PSRAM frame buffer with esp_lcd_panel_draw_bitmap, and let the bounce ISR
+ * read it back out.
+ *
+ * Scanline mode exists because that read-back is continuous and unavoidable:
+ * every frame crosses the external bus twice whether or not anything changed,
+ * which is the bandwidth that capped the art source at 224 px and held the
+ * frame rate near 30. Removing the frame buffer removes both crossings.
+ *
+ * The cost is a hard real-time deadline. A band that arrives late does not drop
+ * a frame, it desynchronises the DMA from the panel output and shifts the image
+ * PERMANENTLY. Keep CONFIG_LCD_RGB_RESTART_IN_VSYNC enabled as the recovery
+ * path, and treat any change to the compositor as a change to an ISR. */
+/* 0 — scanline mode is written but NOT working. Do not flip this to 1 without
+ * reading the note below.
+ *
+ * The compositor and the panel plumbing are complete and correct, and the
+ * integer maths in Vinyl_Record_FillBand is there because of this. What is not
+ * solved is that BOTH callbacks run in ISR context, where the Xtensa FPU
+ * registers are not saved: any float operation panics the core with a
+ * coprocessor exception, and the board boot loops.
+ *
+ * FillBand was converted to integers (isqrt32, 8.8 fixed-point coverage) and
+ * that part is done. Vinyl_Record_BeginFrame still calls sinf/cosf to build the
+ * rotation step and the sweep vector, from the VSYNC callback, which is what
+ * panics now. The fix is either a fixed-point sin/cos table, or moving
+ * BeginFrame's work into the render task and having the ISR only read the
+ * values it produces — the latter is simpler and is where I would start.
+ *
+ * Everything else in the change is live and working: the record still draws
+ * through the framebuffer path, and reverting this flag costs nothing but the
+ * bandwidth win. */
+#define VINYL_SCANLINE_MODE            0
+#define VINYL_SCANLINE_ROWS            16
 
 
 #define LEDC_TIMER              LEDC_TIMER_0

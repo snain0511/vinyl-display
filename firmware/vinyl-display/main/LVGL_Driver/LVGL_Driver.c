@@ -44,6 +44,18 @@ void example_lvgl_flush_cb(lv_disp_drv_t *drv, const lv_area_t *area, lv_color_t
      *
      * Serialised against the record render task on core 1: both copy into the
      * same framebuffer, and interleaved writes tear. */
+#if VINYL_SCANLINE_MODE
+    /* There is no frame buffer to draw into.
+     *
+     * In scanline mode the record composites every pixel directly into the
+     * bounce buffer the panel is clocking out, so esp_lcd_panel_draw_bitmap has
+     * nowhere to put anything — the call would be discarded at best. LVGL has
+     * no visible objects in this UI anyway (text, ring and scrim are all
+     * composited by the record), so this path is only reached if a widget is
+     * added back, and it must not silently appear to work. */
+    lv_disp_flush_ready(drv);
+    return;
+#else
     if (Vinyl_Panel_Lock(portMAX_DELAY)) {
         const int w = offsetx2 - offsetx1 + 1;
         for (int y = offsety1; y <= offsety2; y++) {
@@ -63,6 +75,7 @@ void example_lvgl_flush_cb(lv_disp_drv_t *drv, const lv_area_t *area, lv_color_t
         }
         Vinyl_Panel_Unlock();
     }
+#endif
     lv_disp_flush_ready(drv);
 }
 

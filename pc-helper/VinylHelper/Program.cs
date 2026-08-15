@@ -1,10 +1,23 @@
 ﻿using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
+using System.IO;
+using System.Net.Http;
 using System.Net.WebSockets;
 using System.Text;
 using System.Text.Json;
+using System.Windows;
+using System.Windows.Media.Imaging;
 using Windows.Media.Control;
+
+// System.Drawing and System.Windows.Media both define PixelFormat(s) and Color.
+// The GDI+ ones are used throughout for the resize and packing; WPF's are
+// needed only by DecodeAtSize and the icon test, so those get the alias.
+using PixelFormat = System.Drawing.Imaging.PixelFormat;
+using PixelFormats = System.Windows.Media.PixelFormats;
+using WpfPixelFormat = System.Windows.Media.PixelFormat;
+using BitmapSource = System.Windows.Media.Imaging.BitmapSource;
+using ScaleTransform = System.Windows.Media.ScaleTransform;
 
 namespace VinylHelper;
 
@@ -416,6 +429,42 @@ internal static class Program
                 }
             }
 
+            /* Prefetch the album's cover while the current track plays.
+             *
+             * There is no "next track" in SMTC — it exposes the current session
+             * only — so the next best thing is to warm the cache by ALBUM.
+             * iTunes returns one artwork URL per album, so the moment any track
+             * from it has been fetched, every other track on it is a cache hit
+             * and its cover appears with no network at all.
+             *
+             * Runs off the critical path and only once per album, and the
+             * results land in the same LRU the live path reads, so a skip
+             * forward within an album is instant instead of a 3-4 s wait. */
+            if (!string.IsNullOrWhiteSpace(props.AlbumTitle))
+            {
+                var albumKey = $"a:{artist}\n{props.AlbumTitle}";
+                var shouldPrefetch = false;
+                lock (Prefetched)
+                {
+                    if (!Prefetched.Contains(albumKey))
+                    {
+                        Prefetched.Add(albumKey);
+                        if (Prefetched.Count > 32) Prefetched.Clear();
+                        shouldPrefetch = true;
+                    }
+                }
+                if (shouldPrefetch)
+                {
+                    var alb = props.AlbumTitle;
+                    var art = artist;
+                    _ = Task.Run(async () =>
+                    {
+                        try { await PrefetchAlbumAsync(art, alb, ct); }
+                        catch { /* best effort; the live path still works */ }
+                    }, ct);
+                }
+            }
+
             if (trackChanged)
             {
                 Console.WriteLine($"  {title} - {artist}");
@@ -637,11 +686,29 @@ internal static class Program
     private static readonly Dictionary<string, byte[]> CoverCache = new();
     private static readonly List<string> CoverCacheOrder = new();
 
+    // True short side of each cached SMTC thumbnail, by content hash. Needed
+    // because a cache hit skips the decode that would otherwise measure it, and
+    // the size decides whether the online lookup runs.
+    private static readonly Dictionary<string, int> ThumbSides = new();
+
+    // Track keys whose cover has already been prefetched, so a prefetch is
+    // attempted once rather than on every poll while the track plays.
+    private static readonly HashSet<string> Prefetched = new();
+
     private static byte[]? CoverCacheGet(string key)
     {
         lock (CoverCache)
         {
-            return CoverCache.TryGetValue(key, out var v) ? v : null;
+            if (!CoverCache.TryGetValue(key, out var v)) return null;
+
+            // Promote on hit. Without this the eviction order is insertion
+            // order, not use order, so a cover fetched a while ago and played
+            // constantly is evicted ahead of one fetched recently and never
+            // played again — which is precisely backwards for an album on
+            // repeat.
+            CoverCacheOrder.Remove(key);
+            CoverCacheOrder.Add(key);
+            return v;
         }
     }
 
@@ -649,7 +716,12 @@ internal static class Program
     {
         lock (CoverCache)
         {
-            if (CoverCache.ContainsKey(key)) return;
+            if (CoverCache.ContainsKey(key))
+            {
+                CoverCacheOrder.Remove(key);
+                CoverCacheOrder.Add(key);
+                return;
+            }
             CoverCache[key] = art;
             CoverCacheOrder.Add(key);
             while (CoverCacheOrder.Count > CoverCacheMax)
@@ -679,6 +751,68 @@ internal static class Program
 
         Console.WriteLine("    no online cover, using SMTC thumbnail");
         return await TryGetArtAsync(props);
+    }
+
+    /// <summary>
+    /// Warm the cover cache for every track on an album, in the background.
+    ///
+    /// One iTunes album lookup returns the artwork URL shared by all its
+    /// tracks, so a single download covers the whole record. Each track is then
+    /// keyed into the same LRU the live path reads, which turns a skip within
+    /// the album from a 3-4 second wait into a cache hit.
+    ///
+    /// Deliberately quiet: failures are ignored, and it never sends anything to
+    /// the display. Its only job is to make a later fetch unnecessary.
+    /// </summary>
+    private static async Task PrefetchAlbumAsync(
+        string artist, string album, CancellationToken ct)
+    {
+        if (string.IsNullOrWhiteSpace(album)) return;
+
+        var term = Uri.EscapeDataString($"{artist} {album}".Trim());
+        var url = $"https://itunes.apple.com/search?term={term}" +
+                  "&entity=album&limit=1";
+
+        using var resp = await Http.GetAsync(url, ct);
+        if (!resp.IsSuccessStatusCode) return;
+
+        using var doc = JsonDocument.Parse(await resp.Content.ReadAsByteArrayAsync(ct));
+        var results = doc.RootElement.GetProperty("results");
+        if (results.GetArrayLength() == 0) return;
+
+        if (!results[0].TryGetProperty("collectionId", out var idEl)) return;
+        var artUrl = results[0].GetProperty("artworkUrl100").GetString();
+        if (artUrl is null) return;
+        artUrl = artUrl.Replace("100x100bb", "1200x1200bb");
+
+        var bytes = await Http.GetByteArrayAsync(artUrl, ct);
+        using var ms = new MemoryStream(bytes);
+        using var bmp = DecodeAtSize(ms, ArtSize * 2);
+        var packed = ToRgb565Disc(bmp);
+
+        // Now list the album's tracks and key the same artwork under each, so
+        // TryFetchCoverAsync finds it without any network.
+        var lookup = $"https://itunes.apple.com/lookup?id={idEl.GetRawText()}" +
+                     "&entity=song&limit=60";
+        using var lresp = await Http.GetAsync(lookup, ct);
+        if (!lresp.IsSuccessStatusCode) return;
+
+        using var ldoc = JsonDocument.Parse(await lresp.Content.ReadAsByteArrayAsync(ct));
+        var items = ldoc.RootElement.GetProperty("results");
+        var n = 0;
+        foreach (var item in items.EnumerateArray())
+        {
+            if (!item.TryGetProperty("trackName", out var tn)) continue;
+            var t = tn.GetString();
+            if (string.IsNullOrWhiteSpace(t)) continue;
+
+            var aName = item.TryGetProperty("artistName", out var an)
+                      ? an.GetString() ?? artist : artist;
+            CoverCachePut($"{aName}\n{t}", packed);
+            n++;
+        }
+        if (n > 0)
+            Console.WriteLine($"    prefetched '{album}' cover for {n} tracks");
     }
 
     private static async Task<byte[]?> TryFetchCoverAsync(
@@ -729,7 +863,7 @@ internal static class Program
 
             var bytes = await Http.GetByteArrayAsync(artUrl, ct);
             using var ms = new MemoryStream(bytes);
-            using var bmp = new Bitmap(ms);
+            using var bmp = DecodeAtSize(ms, ArtSize * 2);
             // Size is logged because it is the single best predictor of how the
             // art will look on the panel: anything that arrives well under
             // 1200 has been upscaled by Apple and will stay soft no matter what
@@ -765,7 +899,49 @@ internal static class Program
             await netStream.CopyToAsync(ms);
             ms.Position = 0;
 
-            using var source = new Bitmap(ms);
+            /* Cache on a hash of the thumbnail BYTES, not on title/artist.
+             *
+             * SMTC hands the same image back for every track on an album, and
+             * for live/remix variants whose titles differ. Keying on the
+             * content means those all hit one entry, and it also catches the
+             * case a string key cannot: the same title from a different source
+             * with genuinely different art. */
+            var thumbHash = Convert.ToHexString(
+                System.Security.Cryptography.SHA256.HashData(ms.GetBuffer().AsSpan(0, (int)ms.Length)))
+                .Substring(0, 16);
+            var thumbCached = CoverCacheGet("t:" + thumbHash);
+            if (thumbCached is not null)
+            {
+                lock (ThumbSides)
+                {
+                    LastThumbSide = ThumbSides.TryGetValue(thumbHash, out var s) ? s : 0;
+                }
+                return thumbCached;
+            }
+
+            /* The ORIGINAL dimensions, read before any scaling. DecodeAtSize
+             * may scale the bitmap down, and both the app-icon heuristic and
+             * the "is this good enough to skip the lookup" test need to know
+             * how big the art actually was, not how big it was decoded to. */
+            ms.Position = 0;
+            var probe = BitmapDecoder.Create(
+                ms, BitmapCreateOptions.None, BitmapCacheOption.OnLoad).Frames[0];
+            var trueW = probe.PixelWidth;
+            var trueH = probe.PixelHeight;
+
+            /* App-icon test on the PROBE, which still has its alpha channel.
+             * DecodeAtSize converts to Bgr24 and drops it, so the transparency
+             * half of the heuristic has to run here or not at all. */
+            if (LooksLikeAppIcon(probe))
+            {
+                Console.WriteLine(
+                    $"    ignoring {trueW}x{trueH} app icon, not album art");
+                LastThumbSide = 0;
+                return null;
+            }
+
+            ms.Position = 0;
+            using var source = DecodeAtSize(ms, ArtSize * 2);
 
             /* Reject the browser's own icon.
              *
@@ -783,19 +959,15 @@ internal static class Program
              * change, and worse it sets LastThumbSide, which can convince the
              * helper the thumbnail is good enough to skip the iTunes lookup
              * entirely â€” so the wrong image sticks for the whole track. */
-            if (LooksLikeAppIcon(source))
-            {
-                Console.WriteLine(
-                    $"    ignoring {source.Width}x{source.Height} app icon, not album art");
-                LastThumbSide = 0;
-                return null;
-            }
+            // The TRUE size, not the decoded size — this decides whether the
+            // slow online lookup is worth doing at all.
+            LastThumbSide = Math.Min(trueW, trueH);
+            Console.WriteLine($"    thumbnail {trueW}x{trueH} from SMTC");
 
-            // Size is logged because it decides whether the slow online lookup
-            // is worth doing at all -- see LastThumbSide.
-            LastThumbSide = Math.Min(source.Width, source.Height);
-            Console.WriteLine($"    thumbnail {source.Width}x{source.Height} from SMTC");
-            return ToRgb565Disc(source);
+            var packed = ToRgb565Disc(source);
+            CoverCachePut("t:" + thumbHash, packed);
+            lock (ThumbSides) { ThumbSides[thumbHash] = LastThumbSide; }
+            return packed;
         }
         catch (Exception ex)
         {
@@ -813,22 +985,94 @@ internal static class Program
     /// that carries an unused alpha channel. An image that is small, exactly
     /// square AND actually transparent at its corners is an icon.
     /// </summary>
-    private static bool LooksLikeAppIcon(Bitmap bmp)
+    private static bool LooksLikeAppIcon(BitmapSource bmp)
     {
-        if (bmp.Width != bmp.Height) return false;
-        if (bmp.Width > 256) return false;
-        if (!Image.IsAlphaPixelFormat(bmp.PixelFormat)) return false;
+        if (bmp.PixelWidth != bmp.PixelHeight) return false;
+        if (bmp.PixelWidth > 256) return false;
+
+        // Needs a real alpha channel to be an icon by this test.
+        var fmt = bmp.Format;
+        if (fmt != PixelFormats.Bgra32 && fmt != PixelFormats.Pbgra32 &&
+            fmt != PixelFormats.Rgba64 && fmt != PixelFormats.Prgba64)
+        {
+            return false;
+        }
+
+        var conv = new FormatConvertedBitmap();
+        conv.BeginInit();
+        conv.Source = bmp;
+        conv.DestinationFormat = PixelFormats.Bgra32;
+        conv.EndInit();
 
         // Sample the four corners. Icons are round or padded and leave these
         // transparent; a cover fills its frame edge to edge.
-        var w = bmp.Width - 1;
-        var h = bmp.Height - 1;
+        var w = conv.PixelWidth;
+        var h = conv.PixelHeight;
+        var px = new byte[4];
         var transparent = 0;
-        foreach (var (x, y) in new[] { (0, 0), (w, 0), (0, h), (w, h) })
+        foreach (var (x, y) in new[] { (0, 0), (w - 1, 0), (0, h - 1), (w - 1, h - 1) })
         {
-            if (bmp.GetPixel(x, y).A < 128) transparent++;
+            conv.CopyPixels(new Int32Rect(x, y, 1, 1), px, 4, 0);
+            if (px[3] < 128) transparent++;
         }
         return transparent >= 3;
+    }
+
+    /// <summary>
+    /// Decode a JPEG/PNG straight to approximately <paramref name="targetPx"/>
+    /// on its short side, rather than decoding at full size and resampling.
+    ///
+    /// WIC (behind BitmapDecoder) can scale during decode, which for a
+    /// 1200x1200 JPEG means it never materialises the full-size bitmap at all.
+    /// That is both faster and lower-peak-memory than `new Bitmap(stream)`
+    /// followed by a resize, and it is what makes fetching 1200px covers
+    /// affordable — the previous code decoded 1.4M pixels to keep 50k.
+    ///
+    /// Decoded to 2x the final size, not 1x: the halving chain in
+    /// ToRgb565Disc still wants headroom to average over, and WIC's decode-time
+    /// scaler is a box filter that is good at powers of two but not a
+    /// substitute for the final bicubic step.
+    /// </summary>
+    private static Bitmap DecodeAtSize(Stream stream, int targetPx)
+    {
+        stream.Position = 0;
+        var decoder = BitmapDecoder.Create(
+            stream, BitmapCreateOptions.None, BitmapCacheOption.OnLoad);
+        var frame = decoder.Frames[0];
+
+        var shortSide = Math.Min(frame.PixelWidth, frame.PixelHeight);
+        BitmapSource src = frame;
+        if (shortSide > targetPx)
+        {
+            var scale = (double)targetPx / shortSide;
+            src = new TransformedBitmap(frame, new ScaleTransform(scale, scale));
+        }
+
+        var conv = new FormatConvertedBitmap();
+        conv.BeginInit();
+        conv.Source = src;
+        conv.DestinationFormat = PixelFormats.Bgr24;
+        conv.EndInit();
+
+        var w = conv.PixelWidth;
+        var h = conv.PixelHeight;
+        var stride = w * 3;
+        var buf = new byte[h * stride];
+        conv.CopyPixels(buf, stride, 0);
+
+        var bmp = new Bitmap(w, h, PixelFormat.Format24bppRgb);
+        var data = bmp.LockBits(new Rectangle(0, 0, w, h),
+                                ImageLockMode.WriteOnly, PixelFormat.Format24bppRgb);
+        try
+        {
+            for (var y = 0; y < h; y++)
+            {
+                System.Runtime.InteropServices.Marshal.Copy(
+                    buf, y * stride, data.Scan0 + y * data.Stride, stride);
+            }
+        }
+        finally { bmp.UnlockBits(data); }
+        return bmp;
     }
 
     /// <summary>
