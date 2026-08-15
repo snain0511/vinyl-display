@@ -38,3 +38,4 @@ firmware/vinyl-display/components/lvgl__lvgl/
 *.user
 Thumbs.db
 desktop.ini
+hlog.txt
