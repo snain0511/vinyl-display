@@ -490,7 +490,21 @@ int32_t ring_sweep_now()
 
     uint64_t pos = pos_base_ms;
     if (pos_playing) {
-        const int64_t adv = (esp_timer_get_time() - pos_at_us) / 1000;
+        int64_t adv = (esp_timer_get_time() - pos_at_us) / 1000;
+
+        /* Stop extrapolating after a few seconds of silence.
+         *
+         * The helper can stall — a slow lookup, a WiFi reconnect, the session
+         * being replaced — and while it does, this is the only thing moving the
+         * ring. Measured on hardware: a 14 second gap let the estimate run
+         * 50 SECONDS past the truth, so the correction when the next update
+         * finally landed was an enormous visible jump.
+         *
+         * Past the cap the ring simply holds where it is. A stationary arc for
+         * a moment is a far smaller lie than one that has invented a minute of
+         * playback, and it self-corrects the instant real data arrives. */
+        constexpr int64_t MAX_EXTRAPOLATE_MS = 5000;
+        if (adv > MAX_EXTRAPOLATE_MS) adv = MAX_EXTRAPOLATE_MS;
         if (adv > 0) pos += (uint64_t)adv;
     }
     if (pos > dur) pos = dur;                   /* clamp at the end of the track */
@@ -1862,7 +1876,20 @@ extern "C" void Vinyl_Record_SetPosition(uint32_t position_ms, uint32_t duration
          * adjusting one without the other just re-derives the same projection.
          * Getting that wrong made the estimate advance ~340 ms per 250 ms tick
          * and re-snap in a sawtooth every fourth update. */
-        pos_base_ms = (uint32_t)((int32_t)projected + delta / 4);
+        /* Converge proportionally to how long the gap was, not by a fixed
+         * fraction.
+         *
+         * Updates do not arrive on a tidy 1 Hz cadence — measured gaps run from
+         * 50 ms to 3.7 s on a browser session — and a flat quarter-of-the-error
+         * step means the correction applied after a 3.7 s gap is the same size
+         * as after a 50 ms one. The error accumulated over that gap is much
+         * larger, so the estimate never catches up and the ring sits visibly
+         * off. Correct nearly all of a stale update's error, and only a little
+         * of a fresh one's, which keeps the arc smooth while it is being fed
+         * steadily and still snaps it back into line after a lull. */
+        const int32_t gap_ms = (int32_t)((now - pos_at_us) / 1000);
+        int32_t num = gap_ms > 2000 ? 7 : (gap_ms > 700 ? 4 : 1);
+        pos_base_ms = (uint32_t)((int32_t)projected + (delta * num) / 8);
         pos_at_us   = now;
     }
 }

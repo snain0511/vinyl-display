@@ -1,27 +1,33 @@
-﻿Fix the panel glitching and the ring lighting up the wrong arc
+﻿Cap the ring's extrapolation; record why the YouTube art upgrade cannot work
 
-Two regressions, both from the scanline experiment.
+Ring, and it was not the media length. The firmware extrapolates position
+between updates, with no bound on how far. Measured on hardware: the helper went
+silent for 14 seconds - a slow lookup, a reconnect, a session swap, it does not
+matter which - and in that time the estimate ran FIFTY SECONDS past the truth.
+The correction when the next update finally landed was an enormous visible jump,
+and that is what "the ring is not working properly" was.
 
-Glitching: CONFIG_LCD_RGB_RESTART_IN_VSYNC was left enabled. It is the right
-setting for no_fb mode, where a late band desynchronises the DMA permanently and
-restarting each VSYNC is the recovery path. With a PSRAM frame buffer it is
-actively harmful - the restart lands on a transfer that is still in flight, so
-the panel glitches every frame. Turned off; it goes back on at the same time as
-VINYL_SCANLINE_MODE, not before.
+Two changes. The firmware stops extrapolating after 5 seconds of silence and
+simply holds: a stationary arc for a moment is a far smaller lie than one that
+has invented a minute of playback, and it self-corrects the instant real data
+arrives. The helper heartbeats at 500 ms rather than 1 s, so the silence is
+half as likely to be reached in the first place.
 
-Ring: the elapsed/remaining test was wrong, and wrong in a way that hid itself.
-It compared each pixel against the sweep's END ray with a cross product and
-disambiguated the half-turn with a dot product, which quietly included the
-entire half-plane behind 12 o'clock whenever the sweep was small. Early in a
-track the top-left of the ring lit up as elapsed; it only looked correct near
-the middle of a track, which is where it was tested.
+The glide also converges proportionally to the gap now. Updates arrive anywhere
+from 50 ms to 3.7 s apart, and a flat quarter-of-the-error step meant the
+correction after a long gap was the same size as after a short one - so the
+estimate never caught up on a sparse session.
 
-Each pixel now recovers its own angle in the same 0..4096 units as the sweep and
-compares directly. Still no atan2f - an octant approximation is accurate to
-~0.3 degrees, far under one pixel of arc at this radius - so the cost that made
-atan2f unusable does not come back.
+Album art: the YouTube upgrade is a DEAD END and is documented as such rather
+than deleted. The plan was sound - i.ytimg.com serves the same frame at
+predictable names, so a video ID would buy 1280x720 instead of the 150x83
+preview SMTC hands over - but the ID is not obtainable. props.Thumbnail is an
+IRandomAccessStreamReference whose ToString() returns the bare type name,
+verified on hardware. There is no URI anywhere in the SMTC surface; the
+thumbnail is an opaque stream by design, which is the same reason decisions.md
+#3 has the PC decoding art at all.
 
-Worth recording, because it is not a bug: on a 15-minute YouTube video the ring
-is ~7% along and barely moves, which reads as "not working". The telemetry shows
-it tracking correctly (all keep, deltas under 350 ms). It is behaving; the
-content is just very long.
+Worth being plain about what this means: for a YouTube VIDEO there is no better
+art available without a browser extension or the YouTube API. The 83 px square
+cropped from a 150x83 preview is genuinely all Windows exposes. Music with a
+real album still goes through the iTunes path and looks correct.

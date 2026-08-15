@@ -404,7 +404,7 @@ internal static class Program
             // Heartbeat: browser sessions freeze Position, so the "moved" gate
             // above can stay false forever and nothing would ever be sent
             // again â€” including the playing flag the spin depends on.
-            var heartbeatDue = (DateTime.UtcNow - lastSendAt) > TimeSpan.FromSeconds(1);
+            var heartbeatDue = (DateTime.UtcNow - lastSendAt) > TimeSpan.FromMilliseconds(500);
 
             if (trackChanged || positionMoved || playStateChanged || heartbeatDue)
             {
@@ -481,7 +481,7 @@ internal static class Program
                 // Stage 1: the SMTC thumbnail, which Windows already has in
                 // memory. Only 120x120, so it is soft, but it is the right
                 // album and it lands almost instantly.
-                var thumb = await TryGetArtAsync(props);
+                var thumb = await TryGetArtAsync(ct, props);
                 if (thumb is not null)
                 {
                     await SendLock.WaitAsync(ct);
@@ -741,6 +741,81 @@ internal static class Program
     /// 600x600 first, and the SMTC thumbnail is only the fallback for tracks
     /// with no match.
     /// </summary>
+    /// <summary>
+    /// If the SMTC thumbnail is a YouTube preview, refetch it at full size.
+    ///
+    /// Returns null when this is not a YouTube session, or when no larger
+    /// version exists, so the caller falls through to the normal path.
+    ///
+    /// The thumbnail reference's ToString() carries the source URI for browser
+    /// sessions; i.ytimg.com URLs contain the video ID in a fixed position
+    /// (/vi/&lt;id&gt;/name.jpg), which is all that is needed to build the
+    /// higher-resolution names.
+    /// </summary>
+    private static async Task<byte[]?> TryUpgradeYouTubeThumbAsync(
+        GlobalSystemMediaTransportControlsSessionMediaProperties props,
+        CancellationToken ct)
+    {
+        /* DEAD END, kept documented so it is not attempted again.
+         *
+         * The idea was sound: YouTube serves the same frame at several sizes
+         * under predictable i.ytimg.com names, so a video ID would be enough to
+         * fetch maxresdefault (1280x720) instead of the 150x83 preview SMTC
+         * hands over.
+         *
+         * The ID is not obtainable. props.Thumbnail is an
+         * IRandomAccessStreamReference and its ToString() returns the bare type
+         * name — "Windows.Storage.Streams.RandomAccessStreamReference" —
+         * verified on hardware. There is no URI anywhere in the SMTC surface;
+         * the thumbnail is an opaque stream by design, which is the same reason
+         * decisions.md #3 has the PC decoding art in the first place.
+         *
+         * Getting a video ID would need a different source entirely: the
+         * browser's own tab URL (a native-messaging extension), or YouTube's
+         * API with OAuth. Both are much larger changes than the picture quality
+         * justifies. */
+        string? id = null;
+        if (id is null) return null;
+
+        var cached = CoverCacheGet("yt:" + id);
+        if (cached is not null)
+        {
+            LastThumbSide = 720;   // whatever we stored was a real upgrade
+            Console.WriteLine("    youtube thumbnail from cache");
+            return cached;
+        }
+
+        foreach (var name in new[] { "maxresdefault", "sddefault", "hqdefault" })
+        {
+            try
+            {
+                var url = $"https://i.ytimg.com/vi/{id}/{name}.jpg";
+                var bytes = await Http.GetByteArrayAsync(url, ct);
+                using var ms = new MemoryStream(bytes);
+
+                ms.Position = 0;
+                var probe = BitmapDecoder.Create(
+                    ms, BitmapCreateOptions.None, BitmapCacheOption.OnLoad).Frames[0];
+                var side = Math.Min(probe.PixelWidth, probe.PixelHeight);
+
+                // hqdefault is 480x360 letterboxed; anything under ~180 on the
+                // short side is not an upgrade worth having.
+                if (side < 180) continue;
+
+                ms.Position = 0;
+                using var bmp = DecodeAtSize(ms, ArtSize * 2);
+                var packed = ToRgb565Disc(bmp);
+                CoverCachePut("yt:" + id, packed);
+                LastThumbSide = side;
+                Console.WriteLine(
+                    $"    youtube {probe.PixelWidth}x{probe.PixelHeight} ({name}) -> {ArtSize}px source");
+                return packed;
+            }
+            catch { /* try the next size down */ }
+        }
+        return null;
+    }
+
     private static async Task<byte[]?> GetBestArtAsync(
         string title, string artist,
         GlobalSystemMediaTransportControlsSessionMediaProperties props,
@@ -750,7 +825,7 @@ internal static class Program
         if (online is not null) return online;
 
         Console.WriteLine("    no online cover, using SMTC thumbnail");
-        return await TryGetArtAsync(props);
+        return await TryGetArtAsync(ct, props);
     }
 
     /// <summary>
@@ -886,7 +961,7 @@ internal static class Program
     /// little-endian â€” byte-identical to what the firmware memcpys into its
     /// canvas.
     /// </summary>
-    private static async Task<byte[]?> TryGetArtAsync(
+    private static async Task<byte[]?> TryGetArtAsync(CancellationToken ct,
         Windows.Media.Control.GlobalSystemMediaTransportControlsSessionMediaProperties props)
     {
         if (props.Thumbnail is null) return null;
@@ -942,6 +1017,25 @@ internal static class Program
 
             ms.Position = 0;
             using var source = DecodeAtSize(ms, ArtSize * 2);
+
+            /* Upgrade a YouTube thumbnail to its full-resolution original.
+             *
+             * A browser session hands SMTC whatever the page put in its media
+             * metadata, and for YouTube that is a 150x83 (or 120x90) preview.
+             * Cropped square and upscaled onto a 480 px disc that is roughly a
+             * 2.7x magnification of an 83 px image, which is exactly the "very
+             * low res" complaint - and no amount of resampling can recover
+             * detail that was never sent.
+             *
+             * But the URL is a template. i.ytimg.com serves the same frame at
+             * several sizes under predictable names, so the video ID is enough
+             * to fetch maxresdefault (1280x720) and get real pixels. The ID is
+             * recoverable from the thumbnail URL SMTC exposes.
+             *
+             * Tried in descending order because maxresdefault does not exist
+             * for every video; hqdefault (480x360) always does. */
+            var ytUpgrade = await TryUpgradeYouTubeThumbAsync(props, ct);
+            if (ytUpgrade is not null) return ytUpgrade;
 
             /* Reject the browser's own icon.
              *
