@@ -1,33 +1,30 @@
-﻿Cap the ring's extrapolation; record why the YouTube art upgrade cannot work
+﻿docs: rewrite the handoff for a project whose blocker is solved
 
-Ring, and it was not the media length. The firmware extrapolates position
-between updates, with no bound on how far. Measured on hardware: the helper went
-silent for 14 seconds - a slow lookup, a reconnect, a session swap, it does not
-matter which - and in that time the estimate ran FIFTY SECONDS past the truth.
-The correction when the next update finally landed was an enormous visible jump,
-and that is what "the ring is not working properly" was.
+The handoff still opened with "ONE THING IS BROKEN AND UNSOLVED" and pointed at
+TEXT_SCRIM_PROBLEM.md as live work. Both are now history, and several specific
+claims in the older sections are wrong in ways that would cost a fresh session
+real time.
 
-Two changes. The firmware stops extrapolating after 5 seconds of silence and
-simply holds: a stationary arc for a moment is a far smaller lie than one that
-has invented a minute of playback, and it self-corrects the instant real data
-arrives. The helper heartbeats at 500 ms rather than 1 s, so the silence is
-half as likely to be reached in the first place.
+New section 10 covers this session: the single-ownership fix, the bugs found
+along the way, the measured internal-SRAM budget, the art pipeline, the ring
+position work, and the on-panel diagnostics.
 
-The glide also converges proportionally to the gap now. Updates arrive anywhere
-from 50 ms to 3.7 s apart, and a flat quarter-of-the-error step meant the
-correction after a long gap was the same size as after a short one - so the
-estimate never caught up on a sparse session.
+Corrections marked in place rather than deleted:
 
-Album art: the YouTube upgrade is a DEAD END and is documented as such rather
-than deleted. The plan was sound - i.ytimg.com serves the same frame at
-predictable names, so a video ID would buy 1280x720 instead of the 150x83
-preview SMTC hands over - but the ID is not obtainable. props.Thumbnail is an
-IRandomAccessStreamReference whose ToString() returns the bare type name,
-verified on hardware. There is no URI anywhere in the SMTC surface; the
-thumbnail is an opaque stream by design, which is the same reason decisions.md
-#3 has the PC decoding art at all.
+- The "purple halo" was never a chroma-key leak. It was LVGL's own FPS overlay,
+  CONFIG_LV_USE_PERF_MONITOR, aligned bottom-right and painting on the disc rim.
+- WiFi does not need ~110 KB of internal SRAM. Boot allocation measured at
+  68 KB - but the floor is higher than that, because esp_wifi allocates at
+  RUNTIME as traffic arrives, and a 240 px source that boots cleanly can still
+  starve the radio minutes later. A clean boot proves nothing.
+- Double-buffering was never relevant to the blocker.
+- "Portable C cannot beat LGFX's rotation" is wrong. SPNFY's numbers show
+  bilinear going 51ms -> 29ms with three optimisations we did not try.
 
-Worth being plain about what this means: for a YouTube VIDEO there is no better
-art available without a browser extension or the YouTube API. The 83 px square
-cropped from a 150x83 preview is genuinely all Windows exposes. Music with a
-real album still goes through the iTunes path and looks correct.
+Section 10.7 records what does NOT work and why, so it is not retried: the
+bilinear sampler as written, scanline/no_fb mode (both callbacks run in ISR
+context where the Xtensa FPU is not saved - float panics the core), and the
+YouTube art upgrade (SMTC exposes no URI, verified on hardware).
+
+Section 10.9 is where the next session starts: the SPNFY findings, in
+recommended order.

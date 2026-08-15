@@ -1,9 +1,29 @@
-# Unsolved: the metadata text + scrim on a two-renderer panel
+# SOLVED (2026-08-15): the metadata text + scrim on a two-renderer panel
 
-**Status: NOT FIXED after ~8 attempts.** This document states the goal, the
-hardware and software constraints, everything that has been tried and why each
-failed, and the specific open question. It is written so someone with no prior
-context (human or another model) can reason about it.
+> **THIS IS HISTORY. The problem described here is fixed.**
+>
+> The answer was **candidate (a) in §7**: the record composites the text itself,
+> so there is exactly one writer for every pixel on the panel. LVGL no longer
+> draws anything — it rasterises glyphs into an alpha mask once per track and
+> the compositor blends it. See `handoff.md` §10.1.
+>
+> Two things in this document are now known to be WRONG:
+>
+> - The **"purple halo"** in §4 and §5.8 was not a chroma-key leak. It was
+>   **LVGL's own FPS overlay** — `CONFIG_LV_USE_PERF_MONITOR` was set in
+>   `sdkconfig.defaults`, aligned bottom-right, painting at (409,438)-(479,479)
+>   about three times a second, directly on the disc rim. The chroma key was
+>   retired entirely along with the last LVGL widget.
+> - §7's third option, **double-buffering**, would not have helped. It fixes
+>   tearing, not write ordering between two producers.
+>
+> Keep reading only for *why* the architecture is what it is. The measured
+> constraints in §6 are still accurate and still worth respecting.
+
+This document states the goal, the hardware and software constraints, everything
+that was tried and why each failed, and the question that was eventually
+answered. It is written so someone with no prior context (human or another
+model) can reason about it.
 
 ---
 
