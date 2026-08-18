@@ -39,3 +39,6 @@ firmware/vinyl-display/components/lvgl__lvgl/
 Thumbs.db
 desktop.ini
 hlog.txt
+
+# Python bytecode from tools/
+__pycache__/

@@ -2,6 +2,7 @@
 
 #include <stdint.h>
 #include <stdbool.h>
+#include <stddef.h>     /* size_t, for Vinyl_Record_SetArtJpeg */
 
 #ifdef __cplusplus
 extern "C" {
@@ -74,7 +75,32 @@ extern "C" {
  * aliasing. A bilinear sampler was written and measured to fix it directly and
  * was abandoned — see the comment at the pushRotateZoom call site — so the
  * remaining fix is to give nearest-neighbour more to work with. */
-#define VINYL_RECORD_SRC_D  224
+/* 480 px source - the SAME size as the disc, so rotation does no magnification.
+ *
+ * Every smaller value (192/224/240/320) relied on nearest-neighbour to magnify
+ * the art, and that magnification is visible as softness: at 320 px the upscale
+ * is 1.5x, so each output pixel is a stretched source pixel and fine detail in
+ * a cover is simply not there to draw.
+ *
+ * At 1:1 each output pixel maps to essentially one source pixel at every angle.
+ * Measured earlier, fidelity against an ideally-resampled reference:
+ *
+ *     320px  fidelity 19.56   crawl 22.40
+ *     480px  fidelity 20.09   crawl 14.40   (with a light PC-side prefilter)
+ *
+ * i.e. better on BOTH sharpness and shimmer.
+ *
+ * This was tried and reverted once, when the art was raw RGB565: at 450 KB the
+ * transfer was hopeless and the frame rate fell to 21.5 FPS. JPEG changes the
+ * arithmetic - the payload is ~40 KB - so the only remaining cost is reading a
+ * 468 KB source out of PSRAM during rotate, which is what 1:1 sharpness costs.
+ * Expect ~21-25 FPS; if that is too slow, 320 is the fallback and the spin can
+ * be slowed to compensate for the shimmer.
+ *
+ * MUST equal ArtSize in the helper's Program.cs - the firmware rejects a raw
+ * payload of the wrong length, and a JPEG of the wrong size gets scaled to fit
+ * (which works, but wastes the resolution this setting exists to buy). */
+#define VINYL_RECORD_SRC_D  384
 
 /* Track-change dissolve, ms. The old cover mixes into the new one over this
  * long, one step per rendered frame. Long enough to read as a transition,
@@ -94,6 +120,39 @@ extern "C" {
  *
  * Smaller bands mean more esp_lcd calls, but each is a linear DMA of a few
  * thousand pixels and the per-call overhead is not measurable at this size. */
+/* 8 rows, halved from 16 to buy the art source a place in internal SRAM.
+ *
+ * The source is the buffer that matters: it is read scatteredly by the rotation
+ * (4 taps per output pixel in the bilinear path, 1 in nearest, all at
+ * angle-dependent addresses), so in PSRAM every frame pays cache misses. The
+ * band is written scattered but read LINEARLY by the DMA, which is the one
+ * access pattern PSRAM handles well - and at 480x8 it is only 7.5 KB.
+ *
+ * At 16 rows the arithmetic was: 119072 (src) + 15360 (band) + 98304 (reserve)
+ * = 232736 against 221455 free, so the source missed internal RAM by 11281 B
+ * and silently fell back to PSRAM - costing ~5 ms/frame for the sake of 7.5 KB
+ * of band. Halving the band closes that gap with room to spare.
+ *
+ * The cost is twice as many esp_lcd_panel_draw_bitmap calls. Each is a linear
+ * DMA of a few thousand pixels and the per-call overhead was already measured
+ * as not significant at this size, so this trade is heavily in favour of the
+ * source. */
+/* 16 rows.
+ *
+ * 40 was tried at a 480 px source, together with moving the ring geometry to
+ * PSRAM to make room for it, and it measured NO IMPROVEMENT: median rotate
+ * stayed at ~30 ms and the frame rate did not move. The theory was that a
+ * taller band would improve locality in the rotation's PSRAM reads; it does
+ * not, because the inverse rotation walks the source at an angle-dependent
+ * stride, so consecutive output rows do not map to consecutive source rows
+ * whatever the band height.
+ *
+ * The real constraint is simply the pixel count: 230k output pixels, each a
+ * scattered read from a 468 KB PSRAM buffer. Buffer placement cannot fix that -
+ * only fewer pixels (a smaller source) or fewer reads can.
+ *
+ * 16 is a middle value: 30 pushes per frame, 15 KB internal.
+ */
 #define VINYL_BAND_H        16
 
 /* Spindle hole, composited into the record sprite rather than drawn by LVGL.
@@ -108,6 +167,28 @@ bool Vinyl_Record_Init(void);
 /* Replace the artwork. Expects VINYL_RECORD_SRC_D squared RGB565 pixels,
  * already carrying the vignette treatment. Copied immediately. */
 void Vinyl_Record_SetArt(const uint16_t *rgb565);
+
+/* Replace the artwork from a JPEG, decoded on the device.
+ *
+ * This exists because the raw path is bandwidth-bound, not decode-bound. At
+ * 320 px a raw RGB565 frame is 200 KB and measured 7-19 SECONDS over WiFi
+ * (~26 KB/s), and that number survived every transport fix tried: a 32 KB TCP
+ * window, 30 s socket timeouts, giving the network task priority over the
+ * renderer, and 16 KB message fragmentation. The same cover as JPEG is 15-30 KB,
+ * so it arrives in well under a second, and the decode costs tens of
+ * milliseconds once per track change - hidden behind the crossfade.
+ *
+ * It reverses decisions.md #3 ("raw RGB565, zero on-device decode"), which was
+ * decided when the art was 450 KB and the ESP32 was the slow end. It is not any
+ * more.
+ *
+ * The JPEG must already carry the vignette treatment (the helper bakes it in
+ * before encoding) and should be VINYL_RECORD_SRC_D square; other sizes are
+ * scaled to fit, which is a fallback rather than an intended path.
+ *
+ * Returns false if the decode failed, in which case the previous art is left
+ * untouched rather than replaced with garbage. */
+bool Vinyl_Record_SetArtJpeg(const uint8_t *jpeg, size_t len);
 
 /* Text scrim: a dark ramp over the bottom of the disc, drawn BY THE RECORD.
  *

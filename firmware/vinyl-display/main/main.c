@@ -13,6 +13,7 @@
 #include "Vinyl_UI.h"
 #include "Vinyl_Record.h"
 #include "Vinyl_Text.h"
+#include "Vinyl_Boot.h"
 #include "Vinyl_Net.h"
 #include "GT911.h"
 #include "BAT_Driver.h"
@@ -21,6 +22,15 @@
 #include "esp_timer.h"
 
 static const char *MAIN_TAG = "Vinyl";
+
+/* Render telemetry, written by the render task on core 1 and printed by an
+ * lv_timer on core 0. The split exists because ESP_LOGx blocks on USB-CDC and
+ * must never be called from the render task - see Vinyl_Render_Task. */
+uint32_t vinyl_fps_x10, vinyl_frame_us, vinyl_worst_us, vinyl_stats_seq;
+/* Worst full loop iteration, and what the draw and the sleep were on that same
+ * iteration. iter - draw - slept = time the task was NOT SCHEDULED. */
+uint32_t vinyl_iter_max, vinyl_iter_draw, vinyl_iter_slept;
+static uint32_t draw_us_prev, slept_us_prev;
 
 void Driver_Loop(void *parameter)
 {
@@ -41,18 +51,37 @@ void Driver_Init(void)
     PCF85063_Init();
     QMI8658_Init();
     EXIO_Init();                    // Example Initialize EXIO
-    /* Pinned to core 1, away from LVGL and the RGB panel's bounce-buffer ISR on
-     * core 0. Espressif call out both CPUs hitting PSRAM through cache at once
-     * as a cause of screen shift and flicker, and this task polls I2C sensors
-     * every 100 ms for a UI that no longer displays them. */
+    /* Core 0, priority 1 - NOT core 1.
+     *
+     * This is the stutter fix. This task polls three I2C devices (IMU, RTC,
+     * battery) every 100 ms, and it was pinned to core 1 alongside the render
+     * task. I2C transactions block for milliseconds at a time, and the render
+     * task cannot pre-empt what it is waiting on, so every poll stole a slice of
+     * a frame on the one core that has to hit a 30 ms budget.
+     *
+     * Measured with a total-vs-stages probe: on a spiking interval the draw
+     * itself took 28.6 ms while the FRAME took 99.2 ms - i.e. ~70 ms of a frame
+     * during which the render task simply was not running. The period of the
+     * spikes matched this task's 100 ms poll. Three previous attempts to fix the
+     * stutter inside the renderer (bigger bands, memset clear, lock-free LVGL
+     * flush) changed nothing, because the time was never being spent there.
+     *
+     * The original comment argued for core 1 to keep both CPUs off the PSRAM
+     * cache at once. That reasoning applied when this task shared a core with
+     * LVGL's compositing; now the render task owns core 1 and is the thing that
+     * must not be interrupted, while core 0 runs LVGL, WiFi and the WebSocket -
+     * all of which already tolerate being descheduled.
+     *
+     * Priority 1 as well as core 0: nothing here is time-critical. Sensor
+     * readings feed a UI that does not display them. */
     xTaskCreatePinnedToCore(
         Driver_Loop,
         "Other Driver task",
         4096,
         NULL,
-        3,
+        1,
         NULL,
-        1);
+        0);
 }
 /* Swipe handler: send the command up the WebSocket. The PC helper calls SMTC
  * TrySkipNext/TrySkipPrevious and reports the new track back — the display
@@ -68,6 +97,7 @@ static void on_vinyl_cmd(vinyl_cmd_t cmd)
  *
  * This is an lv_timer, not a FreeRTOS task: LVGL 8.2 is not thread-safe, and
  * lv_timer callbacks run on the same thread as lv_timer_handler below. */
+__attribute__((unused))
 static void Vinyl_SelfTest(lv_timer_t *t)
 {
     /* Real data has taken over — the fake tracks retire permanently. */
@@ -162,6 +192,41 @@ static void Vinyl_SelfTest(lv_timer_t *t)
  * cannot see past it on a slowly turning disc. */
 #define FRAME_BUDGET_US   20000
 
+/* Prints render telemetry from core 0.
+ *
+ * The render task publishes numbers into globals and bumps a sequence counter;
+ * this picks them up and logs them. Logging cannot happen on the render task
+ * because ESP_LOGx blocks on USB-CDC - that was the source of a periodic ~70 ms
+ * frame stall that looked like a rendering fault for a long time.
+ *
+ * Only prints when a frame actually missed budget, so a healthy board is quiet. */
+static void Vinyl_StatsReport(lv_timer_t *t)
+{
+    LV_UNUSED(t);
+    static uint32_t last_seq;
+    if (vinyl_stats_seq == last_seq) return;
+    last_seq = vinyl_stats_seq;
+
+    extern uint32_t vinyl_rec_us_clear, vinyl_rec_us_rot, vinyl_rec_us_push;
+    extern uint32_t vinyl_rec_us_total, vinyl_rec_us_pre, vinyl_rec_us_gapmax;
+
+
+    /* Rate-limited to one line per report window AND only when a frame missed
+     * budget. Even so this is USB-CDC and it blocks; it runs on core 0 so it
+     * cannot stall the renderer directly, but a burst of console output can
+     * still delay LVGL enough to matter. */
+    if (vinyl_fps_x10 < 350 || vinyl_worst_us > 40000) {
+        ESP_LOGW(MAIN_TAG,
+                 "record: %.1f FPS, %u us/frame (scrim %u, rotate %u, push %u"
+                 " pre %u tot %u gap %u) worst %u",
+                 vinyl_fps_x10 / 10.0f, (unsigned)vinyl_frame_us,
+                 (unsigned)vinyl_rec_us_clear, (unsigned)vinyl_rec_us_rot,
+                 (unsigned)vinyl_rec_us_push, (unsigned)vinyl_rec_us_pre,
+                 (unsigned)vinyl_rec_us_total, (unsigned)vinyl_rec_us_gapmax,
+                 (unsigned)vinyl_worst_us);
+    }
+}
+
 static void Vinyl_Render_Task(void *arg)
 {
     const float deg_per_s = (float)VINYL_SPIN_DEG_PER_S;
@@ -183,6 +248,24 @@ static void Vinyl_Render_Task(void *arg)
             angle += deg_per_s * dt;
             if (angle >= 360.0f) angle -= 360.0f;
         }
+        /* Wall-clock accounting for the WHOLE loop iteration.
+         *
+         * draw_us covers Vinyl_Record_Draw. This covers everything else: the
+         * vTaskDelay at the bottom, and any time the scheduler simply does not
+         * run this task. If (iter - draw - slept) is large, the task was
+         * pre-empted, and by something that does not show up in any of the
+         * render timers. */
+        static int64_t prev_iter_us;
+        if (prev_iter_us) {
+            const uint32_t iter_us = (uint32_t)(now_us - prev_iter_us);
+            if (iter_us > vinyl_iter_max) {
+                vinyl_iter_max   = iter_us;
+                vinyl_iter_draw  = draw_us_prev;
+                vinyl_iter_slept = slept_us_prev;
+            }
+        }
+        prev_iter_us = now_us;
+
 
         /* Draw even while paused: the panel still needs the record present, and
          * a static redraw is the same cost as a moving one. */
@@ -202,81 +285,52 @@ static void Vinyl_Render_Task(void *arg)
 #endif
         const uint32_t draw_us = (uint32_t)(esp_timer_get_time() - t0);
         draw_us_total += draw_us;
+        draw_us_prev = draw_us;
         frames++;
+        if (draw_us > worst_us) worst_us = draw_us;
 
-        /* TEMPORARY: draw time bucketed by rotation angle.
+        /* Telemetry is PUBLISHED here and LOGGED elsewhere.
          *
-         * This is the measurement that decides whether a tiled/swizzled source
-         * layout is worth building. The hypothesis is that rotated sampling
-         * walks a line at angle -theta through a row-major source, so
-         * near-vertical angles touch a fresh cache line per pixel and cost more
-         * than near-horizontal ones.
-         *
-         * If draw time varies strongly with angle, that hypothesis is live and a
-         * tile swizzle should flatten it. If it is flat across all buckets, the
-         * renderer is purely bandwidth-bound, no layout change can help, and the
-         * swizzler can be crossed off without writing it.
-         *
-         * 12 buckets of 30 degrees. Rotation is symmetric under 180 degrees for
-         * cache purposes, but the full circle is kept so an asymmetry would show
-         * up rather than being folded away. */
-        {
-            static uint32_t ang_us[12], ang_n[12];
-            const int b = ((int)angle / 30) % 12;
-            ang_us[b] += draw_us;
-            ang_n[b]++;
-
-            static int64_t ang_report_us;
-            if (now_us - ang_report_us >= 6000000) {
-                ang_report_us = now_us;
-                char line[160];
-                int n = 0;
-                for (int i = 0; i < 12; i++) {
-                    n += snprintf(line + n, sizeof(line) - n, "%lu ",
-                                  (unsigned long)(ang_n[i] ? ang_us[i] / ang_n[i] : 0));
-                    ang_us[i] = 0;
-                    ang_n[i] = 0;
-                }
-                ESP_LOGW(MAIN_TAG, "draw us by angle (0,30,..330): %s", line);
-            }
-        }
-
-        /* Worst single frame in the window, and how much of it was the sleep.
-         * Averages hid the problem: stage times stayed flat at ~22 ms while
-         * the frame rate halved, so the loss was never inside the stages. */
-        const uint32_t this_frame_us = (uint32_t)(esp_timer_get_time() - now_us);
-        if (this_frame_us > worst_us) worst_us = this_frame_us;
-
-        /* Report every 30 s, and only if the rate has actually dropped.
-         *
-         * The console is the debugging channel for the WebSocket and the touch
-         * driver too, and a healthy render loop has nothing to say. The
-         * threshold is what makes this useful: every performance problem in
-         * this project was found by the WORST frame, not the average — stage
-         * times stayed flat at ~22 ms while single frames hit 160 ms. If that
-         * ever comes back, this prints; otherwise it stays quiet. */
-        /* 6 s, and unconditional while the renderer is being tuned.
-         *
-         * The 30 s threshold-gated version is right for a shipped build — a
-         * healthy render loop should say nothing — but it makes measuring
-         * painful: every parameter change costs a rebuild, a flash and a
-         * 30-40 s wait for one number, and if the change happens to land above
-         * the threshold it prints nothing at all and the run is wasted. */
+         * Nothing in this task may call ESP_LOGx. The console goes out over
+         * USB-CDC, which blocks until the host drains it - tens of milliseconds
+         * - and a log from core 1 stalls the frame it is reporting on. That was
+         * the stutter: a 6-second profiler log turned single frames from 30 ms
+         * into 98 ms. Storing the numbers and letting a core-0 timer print them
+         * keeps the measurement without the cost. */
         if (now_us - report_us >= 6000000) {
-            const float fps = frames * 1000000.0f / (float)(now_us - report_us);
-            {
-                extern uint32_t vinyl_rec_us_clear, vinyl_rec_us_rot, vinyl_rec_us_push;
-                ESP_LOGW(MAIN_TAG,
-                         "record slow: %.1f FPS, %u us/frame (scrim %u, rotate %u, push %u) worst %u",
-                         fps, (unsigned)(draw_us_total / (frames ? frames : 1)),
-                         (unsigned)vinyl_rec_us_clear, (unsigned)vinyl_rec_us_rot,
-                         (unsigned)vinyl_rec_us_push, (unsigned)worst_us);
-            }
+            vinyl_fps_x10   = (uint32_t)(frames * 10000000.0f / (float)(now_us - report_us));
+            vinyl_frame_us  = draw_us_total / (frames ? frames : 1);
+            vinyl_worst_us  = worst_us;
+            vinyl_stats_seq++;          /* consumed by the reporter on core 0 */
             frames = 0;
             draw_us_total = 0;
             worst_us = 0;
+            vinyl_iter_max = 0;   /* same window as worst_us, so they compare */
             report_us = now_us;
         }
+
+        /* The angle-bucket profiler that used to live here has been REMOVED.
+         *
+         * It logged a 12-bucket histogram every 6 seconds, and that log call was
+         * the stutter. ESP_LOGW goes out over USB-CDC, which blocks until the
+         * host drains its buffer - tens of milliseconds - and it was being made
+         * from the render task on core 1, so the whole frame stalled behind it.
+         *
+         * The evidence, once the timers were fine-grained enough to see it: on a
+         * spiking interval the draw was fully accounted for (tot 29988 us, and
+         * the gap between bands was 2 us) while the FRAME took 97767 us. All of
+         * the missing ~68 ms was outside the draw, in the render loop itself,
+         * and it recurred on the profiler's 6 second period.
+         *
+         * Its question was answered anyway: draw time was flat across angle
+         * buckets, so the renderer is bandwidth-bound and a tile/Morton swizzle
+         * of the source would not help.
+         *
+         * LESSON: do not log from the render task. The per-frame telemetry below
+         * is rate-limited to once every 6 seconds AND only fires when a frame
+         * misses budget, which is rare enough not to matter - but anything more
+         * frequent will show up as exactly this kind of periodic hitch.
+         */
 
         /* Sleep only for the time the frame did NOT use.
          *
@@ -286,13 +340,46 @@ static void Vinyl_Render_Task(void *arg)
          * the frame makes the delay take up the slack instead of adding to it,
          * and a fast frame now actually shows up as a higher rate.
          *
-         * Always yields at least one tick — the task must never starve core 1,
-         * and at 1000 Hz FreeRTOS that costs at most 1 ms. */
+         * MINIMUM YIELD 4 ms, not 1 — this is the album-art transfer fix.
+         *
+         * A frame now costs ~30 ms against a 20 ms budget, so the computed
+         * sleep was negative on almost every frame and clamped to 1 ms. This
+         * task is priority 5, pinned to core 1, and so is the HTTP server's:
+         * yielding 1 ms in 30 left the receive path essentially starved, and
+         * the effect on a 200 KB art frame was dramatic and BIMODAL - measured
+         * on hardware at 0 ms when the link was idle against 4.1 s and 11.9 s
+         * (17 KB/s) while the disc was drawing. It is not a bandwidth limit;
+         * it is the network task not being scheduled.
+         *
+         * Note this is why raising CONFIG_LWIP_TCP_WND_DEFAULT did not help:
+         * a bigger window cannot be drained by a task that never runs.
+         *
+         * 4 ms of every ~34 ms is ~12% of core 1 handed to the network, which
+         * costs about 1 FPS and buys back an art transfer measured in
+         * milliseconds instead of seconds. The spin is time-based (the angle
+         * comes off esp_timer), so a slightly lower frame rate does not slow
+         * the record down - it only makes the motion very slightly coarser. */
         const int64_t frame_us = esp_timer_get_time() - now_us;
         int32_t sleep_ms = (int32_t)((FRAME_BUDGET_US - frame_us) / 1000);
-        if (sleep_ms < 1) sleep_ms = 1;
+        if (sleep_ms < 4) sleep_ms = 4;
+        slept_us_prev = (uint32_t)sleep_ms * 1000u;
         vTaskDelay(pdMS_TO_TICKS(sleep_ms));
     }
+}
+
+/* One-shot internal-heap report, 2 s after boot.
+ *
+ * WiFi allocates internal RAM as traffic arrives rather than all at init, so
+ * the number that matters for sizing the art source is the one after the radio
+ * has settled - not the one at the end of Vinyl_Net_Init. This is that
+ * measurement, moved off the boot path onto a timer so it costs no startup
+ * time. See the art-source comment in Vinyl_Record.h for what it feeds. */
+static void Vinyl_HeapReport(lv_timer_t *t)
+{
+    LV_UNUSED(t);
+    ESP_LOGW(MAIN_TAG, "internal free AFTER lvgl/net: %u B (largest block %u B)",
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
 }
 
 void app_main(void)
@@ -307,7 +394,24 @@ void app_main(void)
     Vinyl_Panel_LockInit();
     LCD_Init();
     Touch_Init();     /* after I2C (Driver_Init) and panel reset (LCD_Init) */
-    SD_Init();
+
+    /* SD_Init() is NOT called. Nothing in this firmware reads the card.
+     *
+     * The only consumer was LVGL_Example.c's info page, which has not been
+     * built since the vinyl UI replaced the demo. Meanwhile the call cost
+     * ~40 ms of every boot failing to find a card that is normally absent:
+     *
+     *     I (937) SD: Initializing SD card
+     *     E (975) sdmmc_common: sdmmc_init_ocr: send_op_cond (1) returned 0x107
+     *     E (976) SD: Failed to initialize the card (ESP_ERR_TIMEOUT)
+     *
+     * It was also configured with format_if_mount_failed = true, which would
+     * PARTITION AND FORMAT any card whose filesystem it could not mount. For a
+     * feature nothing uses, that is a real hazard for no benefit.
+     *
+     * The driver is still compiled and SD_Init() still works if a future
+     * feature wants it - the SD cover cache in docs/handoff.md 10.9 is the
+     * likely candidate. Turn the auto-format off before using it. */
 
     /* Before LVGL_Init, deliberately. Both compete for internal SRAM, and the
      * record's 115 KB source sprite needs one contiguous block — allocate it
@@ -315,6 +419,10 @@ void app_main(void)
      * back to PSRAM, which costs ~16 ms per frame in the rotation. LVGL's
      * buffers are the flexible ones: they fall back gracefully and only carry
      * the ring and the text. */
+    /* Before the record, so the intro is armed and its geometry built before
+     * the render task can draw a single frame. It allocates nothing. */
+    Vinyl_Boot_Init();
+
     const bool record_ok = Vinyl_Record_Init();
     if (!record_ok) {
         ESP_LOGE(MAIN_TAG, "record renderer unavailable — disc will not spin");
@@ -344,13 +452,19 @@ void app_main(void)
     Vinyl_UI_SetCommandHandler(on_vinyl_cmd);
     Vinyl_Net_Init();
 
-    /* The other half of the measurement started above. Whatever is free here is
-     * headroom the source sprite could have taken; the difference between the
-     * two numbers is what LVGL, the WebSocket server and above all WiFi cost. */
-    vTaskDelay(pdMS_TO_TICKS(2000));   /* let WiFi finish its allocations */
-    ESP_LOGW(MAIN_TAG, "internal free AFTER lvgl/net: %u B (largest block %u B)",
-             (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
-             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+    /* The other half of the measurement started above, WITHOUT blocking boot.
+     *
+     * This used to be a flat vTaskDelay(2000) followed by the log, sitting
+     * between Vinyl_Net_Init and the creation of the render task - so the disc
+     * did not start spinning until two seconds after the network was up, for
+     * the sake of a diagnostic print. The measurement is still worth having
+     * (it is what sizes the art source against WiFi's runtime allocations),
+     * but it belongs on a timer, not on the critical path.
+     *
+     * Deferred to an lv_timer that fires once at the same 2 s mark and then
+     * deletes itself. Same number, none of the delay. */
+    lv_timer_t *heap_report = lv_timer_create(Vinyl_HeapReport, 2000, NULL);
+    if (heap_report) lv_timer_set_repeat_count(heap_report, 1);
 
     /* Core 1, away from LVGL and the RGB panel's bounce-buffer ISR on core 0.
      *
@@ -364,6 +478,19 @@ void app_main(void)
      * — it takes what it needs and yields, so nothing below it is starved.
      * WiFi's own tasks sit at 23 and are untouched by this. */
     if (record_ok) {
+        /* Priority 4, dropped from 5.
+         *
+         * esp_http_server's task also runs at 5, so at equal priority the two
+         * only interleaved when this task chose to yield - and with frames
+         * overrunning the budget it yielded the bare minimum. A 200 KB art
+         * frame took 4-12 seconds as a result.
+         *
+         * At 4 the network task pre-empts rendering whenever data arrives,
+         * which is the correct precedence: a dropped frame is invisible, a
+         * stalled transfer is a cover that takes ten seconds to appear. Still
+         * above app_main's LVGL loop (1) and the driver poll (3), so the
+         * original reason for raising it - an art bake on core 0 stretching
+         * frames to 160 ms - is unaffected. WiFi's own tasks sit at 23. */
         xTaskCreatePinnedToCore(
             Vinyl_Render_Task,
             "vinyl_render",
@@ -374,7 +501,25 @@ void app_main(void)
             1);
     }
 
-    lv_timer_create(Vinyl_SelfTest, 250, NULL);
+    /* Vinyl_SelfTest is NOT started any more.
+     *
+     * It existed to drive the UI with fake tracks before there was a PC helper,
+     * and it is now actively harmful: every synthetic track change allocated
+     * 460 KB of PSRAM, filled 147k pixels, pushed it through SetAlbumArt (which
+     * runs a full crossfade) and freed it - all on core 0, saturating the PSRAM
+     * bus that the record renderer reads its source from.
+     *
+     * That was the residual stutter. With the helper disconnected the spikes
+     * still appeared (worst 99-106 ms against a ~30 ms draw), and they tracked
+     * this timer rather than anything on the network. Its own comment had
+     * already recorded causing "worst-case frames of ~120 ms" for the same
+     * reason; the 250 ms period made it a permanent background load.
+     *
+     * The real helper has covered this since M4. To bring the fake tracks back
+     * for bring-up on a board with no PC, re-enable this line. */
+    /* lv_timer_create(Vinyl_SelfTest, 250, NULL); */
+    /* Core 0 telemetry printer - see Vinyl_StatsReport. */
+    lv_timer_create(Vinyl_StatsReport, 1000, NULL);
     /* Let LVGL set the pace. The stock loop slept a fixed 10 ms before every
      * handler call, which capped the whole UI at ~100 Hz before rendering time
      * was even counted — metadata fades got only a handful of steps and looked

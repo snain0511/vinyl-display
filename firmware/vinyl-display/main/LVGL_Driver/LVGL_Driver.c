@@ -56,24 +56,45 @@ void example_lvgl_flush_cb(lv_disp_drv_t *drv, const lv_area_t *area, lv_color_t
     lv_disp_flush_ready(drv);
     return;
 #else
-    if (Vinyl_Panel_Lock(portMAX_DELAY)) {
-        const int w = offsetx2 - offsetx1 + 1;
-        for (int y = offsety1; y <= offsety2; y++) {
-            lv_color_t *row = color_map + (size_t)(y - offsety1) * w;
-            int x = 0;
-            while (x < w) {
-                /* Skip a run of untouched pixels. */
-                while (x < w && row[x].full == VINYL_CHROMA_KEY) x++;
-                if (x >= w) break;
-                const int start = x;
-                while (x < w && row[x].full != VINYL_CHROMA_KEY) x++;
+    /* Scan FIRST, take the lock only if there is something to draw.
+     *
+     * This is the stutter fix. LVGL owns no visible objects in this UI - the
+     * text, ring and scrim are all composited by the record - so in practice
+     * every pixel here is VINYL_CHROMA_KEY and this callback draws nothing at
+     * all. But it used to take the panel lock with portMAX_DELAY *before*
+     * discovering that, and hold it across the whole scan.
+     *
+     * The render task pushes each band under the same lock, so an LVGL refresh
+     * landing mid-frame stalled it for the duration. Measured on hardware: the
+     * render stages summed to ~35 ms while the worst frame was 99-107 ms, i.e.
+     * ~65 ms of a frame spent waiting on a lock held by a callback that had
+     * nothing to draw. That is what read as stuttering.
+     *
+     * Now the scan runs lock-free (it only reads LVGL's own draw buffer, which
+     * the render task never touches) and the lock is taken per run of real
+     * pixels. In the common case - nothing to draw - the lock is never taken. */
+    const int w = offsetx2 - offsetx1 + 1;
+    for (int y = offsety1; y <= offsety2; y++) {
+        lv_color_t *row = color_map + (size_t)(y - offsety1) * w;
+        int x = 0;
+        while (x < w) {
+            /* Skip a run of untouched pixels. */
+            while (x < w && row[x].full == VINYL_CHROMA_KEY) x++;
+            if (x >= w) break;
+            const int start = x;
+            while (x < w && row[x].full != VINYL_CHROMA_KEY) x++;
+
+            /* Real pixels: serialise this run against the record's push.
+             * Bounded wait - if the record is mid-frame, dropping an LVGL run
+             * is far better than stalling the spin. */
+            if (Vinyl_Panel_Lock(pdMS_TO_TICKS(20))) {
                 esp_lcd_panel_draw_bitmap(panel_handle,
                                           offsetx1 + start, y,
                                           offsetx1 + x, y + 1,
                                           row + start);
+                Vinyl_Panel_Unlock();
             }
         }
-        Vinyl_Panel_Unlock();
     }
 #endif
     lv_disp_flush_ready(drv);

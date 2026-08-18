@@ -65,7 +65,15 @@ void SD_Init(void)
     // Options for mounting the filesystem.
     // If format_if_mount_failed is set to true, SD card will be partitioned and formatted in case when mounting fails.  false true
     esp_vfs_fat_sdmmc_mount_config_t mount_config = {
-        .format_if_mount_failed = true,           
+        /* NEVER format automatically.
+         *
+         * This was true, meaning any card whose filesystem could not be
+         * mounted - a card from a camera, a card with a partition table this
+         * build does not understand, a card that simply glitched on read -
+         * would be partitioned and erased by a music display that does not
+         * otherwise use the card at all. Mount failure should be reported, not
+         * "fixed" destructively. */
+        .format_if_mount_failed = false,
         .max_files = 5,
         .allocation_unit_size = 16 * 1024
     };

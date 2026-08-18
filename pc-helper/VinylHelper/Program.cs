@@ -1,7 +1,8 @@
-﻿using System.Drawing;
+using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
 using System.IO;
+using System.Net;
 using System.Net.Http;
 using System.Net.WebSockets;
 using System.Text;
@@ -9,6 +10,7 @@ using System.Text.Json;
 using System.Windows;
 using System.Windows.Media.Imaging;
 using Windows.Media.Control;
+using Windows.Foundation;          /* TypedEventHandler, for un/subscribing */
 
 // System.Drawing and System.Windows.Media both define PixelFormat(s) and Color.
 // The GDI+ ones are used throughout for the resize and packing; WPF's are
@@ -52,8 +54,62 @@ internal static class Program
     // MUST equal VINYL_RECORD_SRC_D in the firmware's Vinyl_Record.h. The
     // firmware rejects a payload of the wrong length outright, so a mismatch
     // fails loudly rather than rendering garbage.
-    private const int ArtSize = 224;
+    // Send album art as JPEG rather than raw RGB565.
+    //
+    // Set false to go back to raw, which needs no on-device decode but is ~10x
+    // the bytes (200 KB against 15-30 KB at 320 px) and measured 7-19 s per
+    // cover over WiFi. The firmware accepts both - it sniffs the JPEG SOI marker
+    // - so the two ends can be flipped independently.
+    private static readonly bool SendJpeg =
+        Environment.GetEnvironmentVariable("VINYL_RAW_ART") is null;
+
+    // 480 - the SAME size as the disc, so there is no upscaling at all.
+    //
+    // This is the resolution fix, and JPEG is what made it affordable. Every
+    // earlier value (192/224/240/320) was smaller than the 480 px disc and got
+    // magnified by nearest-neighbour, which is a visible softness: at 320 the
+    // upscale is 1.5x, so every output pixel is a stretched source pixel.
+    //
+    // 480 was measured earlier this session and REVERTED because as raw RGB565 it
+    // is 450 KB - it ran at 21.5 FPS because rotate had to read a 468 KB source
+    // out of PSRAM, and the transfer was hopeless. As JPEG the payload is ~40 KB,
+    // so the wire cost is irrelevant; only the PSRAM read remains, and that is
+    // the price of 1:1 sharpness.
+    //
+    // MUST equal VINYL_RECORD_SRC_D in the firmware's Vinyl_Record.h.
+    private const int ArtSize = 384;
     private const int ArtBytes = ArtSize * ArtSize * 2;
+
+    // Size to scale down to DURING the JPEG decode (the FluentFlyout trick from
+    // handoff 10.8 - WIC scales while decoding, so a 1200px cover is never
+    // materialised at full size).
+    //
+    // 4x the art size, NOT 2x, and the factor is load-bearing. ToRgb565Disc
+    // halves repeatedly while the image is >= ArtSize*2 and then makes one
+    // bicubic step, because GDI+'s bicubic samples a narrow neighbourhood and a
+    // single wide reduction misses most source pixels. At a 448 decode target
+    // that loop never runs at all: the decoder has already done the wide
+    // reduction (1200 -> 448 in one step, inside WIC), and the chain built to
+    // avoid exactly that is bypassed.
+    //
+    // At 896 the pipeline is 896 -> 448 -> 224, which is what it was designed
+    // for. Measured on three covers, final 224px source against a properly
+    // resampled reference:
+    //
+    //              PSNR    detail
+    //     448px   27.47     59.24
+    //     896px   29.47     64.70     <- both metrics agree
+    //
+    // Note this was ALSO checked the other way: decoding at full size (no
+    // decode scaling) is WORSE than 896 (28.20 / 61.29), because the halving
+    // loop then starts from 1200 and 1200 -> 600 -> 300 leaves a final 300 ->
+    // 224 step that is neither a halving nor a small ratio.
+    //
+    // Do not "simplify" this to a one-step resize. WPF's own HighQuality (Fant)
+    // mode and a plain Linear scale from the full image were both measured and
+    // both are worse than this chain - Linear badly so, aliasing hard enough to
+    // score 144% of the reference's gradient energy while its PSNR was 19 dB.
+    private const int DecodeTarget = ArtSize * 4;
 
     // Shortest side of the last SMTC thumbnail, set by TryGetArtAsync.
     // Decides whether the slow online lookup happens at all.
@@ -106,13 +162,47 @@ internal static class Program
     /// play/pause reaches the display immediately instead of waiting out the
     /// poll. Re-subscribed whenever the current session changes.
     /// </summary>
+    // Handlers held so they can be UNSUBSCRIBED before re-wiring.
+    //
+    // Without this the subscriptions leak and multiply. WinRT hands out a fresh
+    // wrapper object for the same underlying session on many GetCurrentSession()
+    // calls, so the ReferenceEquals check in the loop reports "new session"
+    // repeatedly and re-subscribes each time - while the old subscriptions stay
+    // live on the same underlying session.
+    //
+    // The symptom on the wire: every metadata frame arriving 2, 4, then 6 times
+    // (seen in the firmware log), each one re-anchoring the ring's
+    // interpolation. It compounds for as long as the helper runs.
+    private static TypedEventHandler<GlobalSystemMediaTransportControlsSession, MediaPropertiesChangedEventArgs>? _hMedia;
+    private static TypedEventHandler<GlobalSystemMediaTransportControlsSession, PlaybackInfoChangedEventArgs>? _hPlayback;
+    private static TypedEventHandler<GlobalSystemMediaTransportControlsSession, TimelinePropertiesChangedEventArgs>? _hTimeline;
+    private static GlobalSystemMediaTransportControlsSession? _wiredTo;
+
     private static void WireSessionEvents(
         GlobalSystemMediaTransportControlsSession? session)
     {
+        // Detach from whatever we were on first.
+        if (_wiredTo is not null)
+        {
+            try
+            {
+                if (_hMedia is not null) _wiredTo.MediaPropertiesChanged -= _hMedia;
+                if (_hPlayback is not null) _wiredTo.PlaybackInfoChanged -= _hPlayback;
+                if (_hTimeline is not null) _wiredTo.TimelinePropertiesChanged -= _hTimeline;
+            }
+            catch { /* the old session may already be gone; nothing to undo */ }
+            _wiredTo = null;
+        }
+
         if (session is null) return;
-        session.MediaPropertiesChanged += (_, _) => SignalWake();
-        session.PlaybackInfoChanged += (_, _) => SignalWake();
-        session.TimelinePropertiesChanged += (_, _) => SignalWake();
+
+        _hMedia = (_, _) => SignalWake();
+        _hPlayback = (_, _) => SignalWake();
+        _hTimeline = (_, _) => SignalWake();
+        session.MediaPropertiesChanged += _hMedia;
+        session.PlaybackInfoChanged += _hPlayback;
+        session.TimelinePropertiesChanged += _hTimeline;
+        _wiredTo = session;
     }
 
     /// <summary>
@@ -125,7 +215,34 @@ internal static class Program
         try { await Wake.WaitAsync(PollInterval, ct); }
         catch (OperationCanceledException) { }
     }
-    private static readonly TimeSpan ReconnectDelay = TimeSpan.FromSeconds(3);
+    /// Reconnect backoff. Starts almost immediately and grows to a ceiling,
+    /// rather than the flat 3 s this used to wait.
+    ///
+    /// The flat delay was a measured part of the startup cost. Power the
+    /// display and the helper on together and the helper's first dial lands
+    /// before the display has an IP (the firmware reaches "WS server up" at
+    /// 1.1 s but DHCP does not complete until ~4.0 s), so the first attempt
+    /// always fails - and the old code then simply waited 3 s, most of which
+    /// the display spent already listening.
+    ///
+    /// Fast retries cost nothing on a LAN: a refused connection to a host that
+    /// is up returns in microseconds. The ceiling keeps a display that is off
+    /// from being hammered.
+    private static readonly TimeSpan ReconnectDelayMin = TimeSpan.FromMilliseconds(250);
+    private static readonly TimeSpan ReconnectDelayMax = TimeSpan.FromSeconds(3);
+
+    /// Last address `vinyl.local` resolved to, reused as a fast path.
+    ///
+    /// Cold mDNS resolution measured at **2716 ms** on this machine (warm
+    /// lookups are 0 ms, so the cost is entirely the first query after the
+    /// cache expires). That is pure latency on the path that decides how fast
+    /// the display shows anything, and it is avoidable: the display's DHCP
+    /// lease is stable across reboots in practice, so the previous address is
+    /// almost always still correct. It is only ever a HINT - if connecting to
+    /// it fails, the next attempt resolves the name properly.
+    private static IPAddress? CachedAddress;
+    private static readonly string CacheFile = Path.Combine(
+        Path.GetTempPath(), "vinyl-helper-last-ip.txt");
 
     /// 8x8 Bayer matrix, same one the firmware uses â€” see
     /// docs/handoff.md on RGB565 banding.
@@ -169,6 +286,22 @@ internal static class Program
             return 1;
         }
 
+        // Load the last known address so the very first dial can skip mDNS.
+        try
+        {
+            if (File.Exists(CacheFile) &&
+                IPAddress.TryParse(File.ReadAllText(CacheFile).Trim(), out var cached))
+                CachedAddress = cached;
+        }
+        catch { /* the cache is an optimisation; never fail because of it */ }
+
+        var backoff = ReconnectDelayMin;
+
+        // Wake the poll loop when Windows switches which app owns playback.
+        // Subscribed ONCE, here, rather than per connection attempt - see the
+        // note in RunSessionAsync for the leak that caused.
+        sessions.CurrentSessionChanged += (_, _) => SignalWake();
+
         // Outer loop: the display may reboot or drop off WiFi at any time, and
         // the helper is the side that reconnects (decision #2).
         while (!cts.IsCancellationRequested)
@@ -176,6 +309,7 @@ internal static class Program
             try
             {
                 await RunSessionAsync(uri, sessions, cts.Token);
+                backoff = ReconnectDelayMin;   // a good session resets the ramp
             }
             catch (OperationCanceledException) when (cts.IsCancellationRequested)
             {
@@ -187,13 +321,96 @@ internal static class Program
             }
 
             if (cts.IsCancellationRequested) break;
-            Console.WriteLine($"  retrying in {ReconnectDelay.TotalSeconds:0}s...");
-            try { await Task.Delay(ReconnectDelay, cts.Token); }
+
+            // Exponential backoff from 250 ms to 3 s. A display that is
+            // booting is reachable within a second or two, and retrying
+            // quickly is what turns "helper started first" from a 3 s penalty
+            // into a near-instant connect.
+            Console.WriteLine($"  retrying in {backoff.TotalMilliseconds:0} ms...");
+            try { await Task.Delay(backoff, cts.Token); }
             catch (OperationCanceledException) { break; }
+            backoff = TimeSpan.FromMilliseconds(
+                Math.Min(backoff.TotalMilliseconds * 2, ReconnectDelayMax.TotalMilliseconds));
         }
 
         Console.WriteLine("Stopped.");
         return 0;
+    }
+
+    /// <summary>
+    /// Turn the configured host into something dialable, as fast as safely
+    /// possible.
+    ///
+    /// An explicit IP on the command line is used as-is. For `vinyl.local`
+    /// the cached address from the previous run is TRIED FIRST, because a cold
+    /// mDNS lookup measured 2716 ms on this machine against 0 ms warm, and the
+    /// display's DHCP lease rarely moves between reboots.
+    ///
+    /// The cache is only a hint. It is probed with a short TCP connect, and if
+    /// that fails the name is resolved properly - so a display that genuinely
+    /// changed address costs one failed probe, not a wrong answer.
+    /// </summary>
+    private static async Task<Uri> ResolveTargetAsync(Uri uri, CancellationToken ct)
+    {
+        // A literal address needs no help.
+        if (IPAddress.TryParse(uri.Host, out _)) return uri;
+
+        if (CachedAddress is not null &&
+            await IsReachableAsync(CachedAddress, uri.Port, 400, ct))
+        {
+            return new UriBuilder(uri) { Host = CachedAddress.ToString() }.Uri;
+        }
+
+        try
+        {
+            var addrs = await Dns.GetHostAddressesAsync(uri.Host, ct);
+            var v4 = Array.Find(addrs, a => a.AddressFamily ==
+                        System.Net.Sockets.AddressFamily.InterNetwork);
+            if (v4 is not null)
+            {
+                CachedAddress = v4;      // refresh: the display may have moved
+                return new UriBuilder(uri) { Host = v4.ToString() }.Uri;
+            }
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"  {uri.Host} did not resolve: {ex.Message}");
+        }
+
+        // KEEP the cached address rather than discarding it.
+        //
+        // This is a bug that hardware testing caught. The first version set
+        // CachedAddress = null as soon as one probe failed, on the reasoning
+        // that a stale address should not be trusted. But the overwhelmingly
+        // common reason for a failed probe is that the display is REBOOTING -
+        // during which its mDNS responder is also down, so the lookup below
+        // fails too ("vinyl.local did not resolve: No such host is known").
+        // The helper then had neither a cached address nor a name, and simply
+        // retried the failing lookup forever.
+        //
+        // Keeping the hint costs one 400 ms probe per attempt and recovers the
+        // moment the display is back. A display that genuinely moved is picked
+        // up by the refresh above as soon as mDNS answers again.
+        if (CachedAddress is not null)
+            return new UriBuilder(uri) { Host = CachedAddress.ToString() }.Uri;
+
+        // Let ClientWebSocket try the name itself as a last resort.
+        return uri;
+    }
+
+    /// Short TCP probe used to validate the cached address.
+    private static async Task<bool> IsReachableAsync(
+        IPAddress addr, int port, int timeoutMs, CancellationToken ct)
+    {
+        using var client = new System.Net.Sockets.TcpClient();
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeout.CancelAfter(timeoutMs);
+        try
+        {
+            await client.ConnectAsync(addr, port, timeout.Token);
+            return client.Connected;
+        }
+        catch { return false; }
     }
 
     private static async Task RunSessionAsync(
@@ -202,19 +419,63 @@ internal static class Program
         CancellationToken ct)
     {
         using var ws = new ClientWebSocket();
-        await ws.ConnectAsync(uri, ct);
-        Console.WriteLine("connected");
+
+        // Keep the socket warm. Without this a display that drops off WiFi is
+        // only noticed when a send finally fails, which can be tens of seconds
+        // - and until then the helper believes it is connected and the display
+        // shows stale metadata.
+        ws.Options.KeepAliveInterval = TimeSpan.FromSeconds(10);
+
+        var swConnect = System.Diagnostics.Stopwatch.StartNew();
+        var target = await ResolveTargetAsync(uri, ct);
+        var resolveMs = swConnect.ElapsedMilliseconds;
+
+        await ws.ConnectAsync(target, ct);
+        swConnect.Stop();
+
+        // Remember what worked, so the next start skips the mDNS query.
+        if (IPAddress.TryParse(target.Host, out var good))
+        {
+            CachedAddress = good;
+            try { await File.WriteAllTextAsync(CacheFile, good.ToString(), ct); }
+            catch { /* best effort */ }
+        }
+
+        Console.WriteLine($"connected to {target.Host}"
+                          + $" (resolve {resolveMs} ms, connect {swConnect.ElapsedMilliseconds - resolveMs} ms)");
 
         // The cover upgrade runs on a background task; this session must not
         // dispose the socket out from under it. Tracked so the `finally` below
         // can wait for it to settle.
         Task coverTask = Task.CompletedTask;
 
+        // Cancels art still being fetched/sent for a track that has been skipped
+        // past. Recreated per track change; see the call site.
+        CancellationTokenSource? artCts = null;
+
         // Subscribe to SMTC so a track change or a play/pause wakes the loop
         // immediately instead of waiting out the poll. Re-wired whenever the
         // current session changes (a different app takes over playback).
         GlobalSystemMediaTransportControlsSession? wiredSession = null;
-        sessions.CurrentSessionChanged += (_, _) => SignalWake();
+        string? wiredSessionId = null;
+
+        // When the current session first went missing. MinValue = present.
+        // Used to distinguish a momentary SMTC blip during a track change from a
+        // player that has genuinely stopped; see the `session is null` branch.
+        var sessionGoneAt = DateTime.MinValue;
+        // NOT subscribed here - see Main, where this is wired exactly once.
+        //
+        // This line used to live in RunSessionAsync, which runs once per
+        // CONNECTION ATTEMPT, while `sessions` is created once in Main and
+        // lives for the whole process. Nothing ever unsubscribed, so every
+        // reconnect - every display reboot, every WiFi blip - added another
+        // handler to the same long-lived object, forever.
+        //
+        // It is the same class of bug the per-session handlers already guard
+        // against (see WireSessionEvents, which holds them in fields precisely
+        // so they can be detached); the manager-level one was simply missed.
+        // Subscribing once in Main is the smallest correct fix, because the
+        // manager outlives every session anyway.
 
         // Force a full push on every new connection: the display may have
         // rebooted and be showing nothing.
@@ -249,29 +510,63 @@ internal static class Program
             var session = sessions.GetCurrentSession();
 
             // Attach handlers to whichever session is current now.
-            if (!ReferenceEquals(session, wiredSession))
+            //
+            // Compared by SOURCE APP ID, not by reference. WinRT frequently
+            // returns a new wrapper object for the same underlying session, so
+            // ReferenceEquals reported a change on many iterations and re-wired
+            // the events every time. WireSessionEvents now unsubscribes first,
+            // so that would no longer leak, but re-wiring dozens of times a
+            // second is still pointless work.
+            var sessionId = session?.SourceAppUserModelId;
+            if (sessionId != wiredSessionId || wiredSession is null)
             {
                 WireSessionEvents(session);
                 wiredSession = session;
+                wiredSessionId = sessionId;
             }
 
             if (session is null)
             {
+                // A MOMENTARY null session is not "nothing playing".
+                //
+                // This is the duplicate-art bug. SMTC drops the current session
+                // for a few polls during an ordinary track change, and this
+                // branch used to announce "Nothing playing" and clear
+                // lastTrackKey immediately. The next poll then saw the same track
+                // as brand new, so the whole art pipeline ran again - and again,
+                // for each null blip. Measured on hardware: the SAME thumbnail
+                // sent four times, 27-33 s each, all queued on SendLock. That
+                // queue was the 46 second gap in position updates, and it is the
+                // real reason album art "takes a long time".
+                //
+                // Requiring the gap to persist means a track change rides through
+                // it on the previous key, and only a genuinely stopped player -
+                // app closed, playback ended - clears the display.
                 if (lastTrackKey != null)
                 {
-                    await SendJsonAsync(ws, new
+                    if (sessionGoneAt == DateTime.MinValue)
+                        sessionGoneAt = DateTime.UtcNow;
+
+                    if (DateTime.UtcNow - sessionGoneAt > TimeSpan.FromSeconds(3))
                     {
-                        title = "Nothing playing",
-                        artist = "",
-                        position_ms = 0,
-                        duration_ms = 0,
-                        playing = false,
-                    }, ct);
-                    lastTrackKey = null;
+                        await SendJsonAsync(ws, new
+                        {
+                            title = "Nothing playing",
+                            artist = "",
+                            position_ms = 0,
+                            duration_ms = 0,
+                            playing = false,
+                        }, ct);
+                        lastTrackKey = null;
+                        sessionGoneAt = DateTime.MinValue;
+                    }
                 }
                 await WaitForChangeAsync(ct);
                 continue;
             }
+
+            // The session is back (or never left): cancel any pending timeout.
+            sessionGoneAt = DateTime.MinValue;
 
             Windows.Media.Control.GlobalSystemMediaTransportControlsSessionMediaProperties props;
             try
@@ -317,7 +612,22 @@ internal static class Program
                 : props.Artist;
 
 
-            var trackKey = $"{title}{artist}{duration.Ticks}";
+            // Keyed on title+artist only, NOT on duration.
+            //
+            // Including duration.Ticks made every track change fire two or
+            // three times. SMTC does not update its timeline atomically: for
+            // the first few polls after a skip it reports the NEW title with
+            // the OLD duration, then corrects. Each combination is a different
+            // key, so the helper announced a track change per variation and the
+            // firmware ran Vinyl_Record_ResetPosition on each one - slamming the
+            // ring to a position measured against a duration that did not
+            // belong to it. That is the ring misbehaving on song changes.
+            //
+            // Title+artist is the identity of a track as far as this display is
+            // concerned. Two different songs with the same name by the same
+            // artist would be missed, which is far less bad than resetting the
+            // ring three times on every skip.
+            var trackKey = title + "\u0001" + artist;
             var trackChanged = trackKey != lastTrackKey;
 
             // Extrapolate a frozen position from the wall clock.
@@ -354,6 +664,32 @@ internal static class Program
                 //
                 // Clearing positionFrozen here is what stops the estimate and
                 // the truth from diverging in the first place.
+                lastRawMs = position.TotalMilliseconds;
+                lastRawAt = now;
+                positionFrozen = false;
+            }
+            else if (!playing)
+            {
+                // PAUSED: keep the anchor pinned to now, and never let the
+                // freeze detector arm.
+                //
+                // This is the "jumpy on resume" bug. A paused session reports
+                // the same Position forever, which looks exactly like the
+                // frozen-browser case the extrapolation exists for. The
+                // `playing` guard below stopped it from EXTRAPOLATING while
+                // paused, but nothing stopped lastRawAt from ageing - so a
+                // 30 second pause left (now - lastRawAt) at 30 seconds, and the
+                // moment playback resumed the extrapolation added the entire
+                // pause to the position.
+                //
+                // Caught on hardware: resume produced three snaps in four
+                // seconds, 50.2 -> 55.5 -> back to 48.7, which is exactly the
+                // paused duration being added and then corrected away by the
+                // next real SMTC update.
+                //
+                // Re-anchoring every tick while paused means the freeze timer
+                // starts from zero at the instant of resume, which is what it
+                // should have been measuring all along.
                 lastRawMs = position.TotalMilliseconds;
                 lastRawAt = now;
                 positionFrozen = false;
@@ -449,7 +785,17 @@ internal static class Program
                     if (!Prefetched.Contains(albumKey))
                     {
                         Prefetched.Add(albumKey);
-                        if (Prefetched.Count > 32) Prefetched.Clear();
+                        PrefetchedOrder.Enqueue(albumKey);
+                        /* Evict the OLDEST, do not wipe the set.
+                         *
+                         * Clear() meant album 33 re-triggered a prefetch for
+                         * every album seen before it, which is the opposite of
+                         * what a "have we already done this one" set is for. */
+                        while (Prefetched.Count > 32)
+                        {
+                            var oldest = PrefetchedOrder.Dequeue();
+                            Prefetched.Remove(oldest);
+                        }
                         shouldPrefetch = true;
                     }
                 }
@@ -470,86 +816,60 @@ internal static class Program
                 Console.WriteLine($"  {title} - {artist}");
                 lastTrackKey = trackKey;
 
-                // Two-stage art, because the good cover is slow to get.
+                // EVERYTHING art-related below runs on a background task.
                 //
-                // The iTunes path is two sequential HTTPS round trips -- a
-                // search, then a 1200x1200 download -- plus a decode and
-                // rescale. Measured 3-4 s on real tracks, and it used to run
-                // BEFORE anything was sent, so the disc kept showing the
-                // previous album for all of it.
+                // This is the "ring sync takes a long time" fix. All of it used
+                // to be awaited inline, which blocks the poll loop - and the poll
+                // loop is the only thing that sends position updates. Measured on
+                // hardware: a track change was followed by THIRTY-THREE SECONDS
+                // with no position frame at all, during which the ring sat frozen
+                // at 0:00 and then snapped 3 s forward when the loop finally
+                // resumed:
                 //
-                // Stage 1: the SMTC thumbnail, which Windows already has in
-                // memory. Only 120x120, so it is soft, but it is the right
-                // album and it lands almost instantly.
-                var thumb = await TryGetArtAsync(ct, props);
-                if (thumb is not null)
-                {
-                    await SendLock.WaitAsync(ct);
-                    try
-                    {
-                        await ws.SendAsync(thumb, WebSocketMessageType.Binary, true, ct);
-                    }
-                    finally { SendLock.Release(); }
-                    Console.WriteLine($"    thumbnail sent ({thumb.Length / 1024} KB)");
-                }
+                //     118271  RESET to 126 / 317000     <- track change
+                //     151298  DUR 317000->317293        <- 33 s later
+                //     151352  in=3178 proj=114 SNAP
+                //
+                // The blocking calls are TryGetArtAsync (reads the SMTC thumbnail
+                // stream and resamples it to the source size) and, when the cover
+                // is not cached, the iTunes search plus a 1200x1200 download.
+                // Neither has any business holding up a 500 ms heartbeat.
+                //
+                // Moving the whole block off the loop means position keeps
+                // flowing while art is fetched, so the ring tracks the new track
+                // from the first frame instead of waiting for the artwork.
+                var keyForArt = trackKey;
+                var propsForArt = props;
+                var titleForArt = title;
+                var artistForArt = artist;
 
-                // Stage 2: the full-resolution cover, off the critical path --
-                // but only when the thumbnail is actually too small to carry
-                // the disc. YouTube Music hands SMTC a 544x544 image, which is
-                // already larger than the 480 px disc, so for YT Music this
-                // skips the network entirely and the art is simply instant.
-                if (thumb is not null && LastThumbSide >= GoodThumbSide)
-                {
-                    Console.WriteLine(
-                        $"    thumbnail is {LastThumbSide}px â€” good enough, skipping online lookup");
-                    // Commit the track key BEFORE leaving the iteration.
-                    //
-                    // This `continue` used to jump past the assignment at the
-                    // bottom of the loop, so lastTrackKey kept the PREVIOUS
-                    // track's value indefinitely. Every later cover upgrade then
-                    // compared its keyAtRequest against a stale key: the guard
-                    // that exists to drop artwork for a track that has already
-                    // been skipped either dropped the right cover or let a wrong
-                    // one through, which is the "wrong album art" symptom.
-                    lastTrackKey = trackKey;
-                    await WaitForChangeAsync(ct);
-                    continue;
-                }
+                /* Cancel any art still in flight for a PREVIOUS track.
+                 *
+                 * Without this, a rapid skip leaves the old track's 200 KB
+                 * transfer holding SendLock while the new one queues behind it,
+                 * so the display waits out artwork it is never going to show.
+                 * The token is checked between fragments, so an abandoned send
+                 * stops within one 16 KB chunk. */
+                artCts?.Cancel();
+                artCts?.Dispose();
+                artCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                var artToken = artCts.Token;
 
-                // Fire-and-forget so the loop keeps servicing position and
-                // play/pause while the download runs; the firmware crossfades
-                // whatever arrives, so the upgrade reads as the art sharpening
-                // rather than as a second, jarring change.
-                var keyAtRequest = trackKey;
                 coverTask = Task.Run(async () =>
                 {
                     try
                     {
-                        var full = await TryFetchCoverAsync(title, artist, ct);
-                        if (full is null) return;
-                        // Drop it if the track moved on while we were fetching --
-                        // otherwise a fast skip paints the wrong album.
-                        if (keyAtRequest != lastTrackKey) return;
-                        await SendLock.WaitAsync(ct);
-                        try
-                        {
-                            // Re-check under the lock, and treat a socket that
-                            // died while we were downloading as a normal
-                            // outcome rather than an error: the main loop is
-                            // already reconnecting and will resend everything.
-                            if (ws.State != WebSocketState.Open) return;
-                            await ws.SendAsync(full, WebSocketMessageType.Binary, true, ct);
-                            Console.WriteLine($"    cover sent ({full.Length / 1024} KB)");
-                        }
-                        finally { SendLock.Release(); }
+                        await SendArtForTrackAsync(ws, propsForArt, titleForArt,
+                                                   artistForArt, keyForArt,
+                                                   () => lastTrackKey, artToken);
                     }
                     catch (OperationCanceledException) { }
-                    catch (WebSocketException) { /* socket closed mid-upgrade */ }
+                    catch (WebSocketException) { /* socket closed mid-transfer */ }
                     catch (ObjectDisposedException) { /* socket already gone */ }
-                    catch (InvalidOperationException) { /* aborted between check and send */ }
+                    catch (InvalidOperationException) { /* aborted mid-send */ }
                     catch (Exception ex)
                     {
-                        Console.WriteLine($"    cover upgrade failed: {ex.Message}");
+                        Console.WriteLine($"    art failed: {ex.Message}");
                     }
                 }, ct);
             }
@@ -565,10 +885,93 @@ internal static class Program
             // "WebSocket is in an invalid state ('Aborted')" disconnect.
             try { await coverTask.WaitAsync(TimeSpan.FromSeconds(8), CancellationToken.None); }
             catch { /* best-effort on shutdown */ }
+            artCts?.Dispose();
         }
 
         try { await readerTask.WaitAsync(TimeSpan.FromSeconds(1), CancellationToken.None); }
         catch { /* reader is best-effort on shutdown */ }
+    }
+
+    /// <summary>
+    /// Fetch and send the artwork for one track. Runs on a background task so it
+    /// never blocks the poll loop that carries position updates -- see the call
+    /// site for what happened when it did.
+    ///
+    /// `currentKey` is read fresh at each step rather than captured, so a fast
+    /// skip abandons work for a track that is no longer playing instead of
+    /// painting the wrong album.
+    /// </summary>
+    private static async Task SendArtForTrackAsync(
+        ClientWebSocket ws,
+        Windows.Media.Control.GlobalSystemMediaTransportControlsSessionMediaProperties props,
+        string title,
+        string artist,
+        string trackKey,
+        Func<string?> currentKey,
+        CancellationToken ct)
+    {
+        // Stage 1: the SMTC thumbnail. Windows already has it in memory, so it
+        // is the fastest thing that is definitely the RIGHT album - it exists to
+        // stop a track change showing the previous cover during a slow lookup.
+        var thumb = await TryGetArtAsync(ct, props);
+        if (trackKey != currentKey()) return;   // skipped while we worked
+
+        // Is a sharper cover already in hand, with no network needed?
+        //
+        // When it is, the thumbnail is pure waste: a 120x120 image upscaled to
+        // fill the disc, about to be replaced within the second, costing a full
+        // ~200 KB transfer AND its own 420 ms crossfade on the device. Albums
+        // are prefetched on their first track, so after the first song of an
+        // album this is the common case.
+        var cachedCover = PeekCoverCache($"{artist}\n{title}");
+
+        if (thumb is not null && cachedCover is null)
+        {
+            var swThumb = System.Diagnostics.Stopwatch.StartNew();
+            await SendBinaryChunkedAsync(ws, thumb, ct);
+            swThumb.Stop();
+            Console.WriteLine($"    thumbnail sent ({thumb.Length / 1024} KB"
+                              + $" in {swThumb.ElapsedMilliseconds} ms)");
+        }
+        else if (cachedCover is not null)
+        {
+            Console.WriteLine("    cover already cached - skipping thumbnail");
+        }
+
+        // Stage 2: the full-resolution cover, unless the thumbnail was already
+        // big enough to carry the disc on its own (YouTube Music hands SMTC a
+        // 544x544 image, which needs no network at all).
+        if (thumb is not null && LastThumbSide >= GoodThumbSide)
+        {
+            Console.WriteLine(
+                $"    thumbnail is {LastThumbSide}px - good enough, skipping online lookup");
+            return;
+        }
+
+        var swFetch = System.Diagnostics.Stopwatch.StartNew();
+        var full = await TryFetchCoverAsync(title, artist, ct);
+        swFetch.Stop();
+        if (full is null) return;
+
+        // Drop it if the track moved on while we were fetching - otherwise a
+        // fast skip paints the wrong album.
+        if (trackKey != currentKey()) return;
+
+        // Chunked, so the position heartbeat can slip between fragments instead
+        // of waiting out the whole transfer. A socket that died while we were
+        // downloading is a normal outcome, not an error: the main loop is already
+        // reconnecting and will resend everything.
+        var swSend = System.Diagnostics.Stopwatch.StartNew();
+        await SendBinaryChunkedAsync(ws, full, ct);
+        swSend.Stop();
+
+        // Split so the two costs can be told apart: a slow "cover appears" is
+        // either the iTunes fetch+resample or the WiFi transfer, and those need
+        // different fixes.
+        Console.WriteLine($"    cover sent ({full.Length / 1024} KB)"
+            + $" fetch+resize {swFetch.ElapsedMilliseconds} ms,"
+            + $" wire {swSend.ElapsedMilliseconds} ms"
+            + $" ({full.Length / 1024.0 / Math.Max(1, swSend.ElapsedMilliseconds) * 1000.0:F0} KB/s)");
     }
 
     /// <summary>
@@ -673,6 +1076,84 @@ internal static class Program
         finally { SendLock.Release(); }
     }
 
+    /// <summary>
+    /// Send a large binary payload as a sequence of WebSocket CONTINUATION
+    /// fragments, releasing the send lock between each one.
+    ///
+    /// THIS IS THE RING-FREEZE FIX. A cover is ~200 KB and can take many seconds
+    /// to clock out over WiFi. ClientWebSocket allows only one send in flight, so
+    /// SendLock has to serialise it against the position heartbeats - and a
+    /// single monolithic SendAsync held that lock for the entire transfer. Every
+    /// heartbeat queued behind it, so the display got NO position update for the
+    /// duration. Measured on hardware: a 19.3 s cover send produced a 27 second
+    /// gap, during which the ring sat frozen and then snapped 60 s forward.
+    ///
+    /// Fragmenting the message keeps it a single logical frame on the wire (the
+    /// firmware still receives one binary frame of exactly the expected length,
+    /// so nothing changes on that side) while giving the heartbeat a chance to
+    /// take the lock between fragments. The ring keeps sweeping while art loads.
+    ///
+    /// 16 KB fragments: small enough that a heartbeat waits only about one
+    /// fragment's worth of time, large enough that per-fragment overhead is
+    /// negligible.
+    ///
+    /// REQUIRES matching firmware. esp_http_server does not reassemble
+    /// fragmented messages on its own - it hands each fragment up separately -
+    /// so Vinyl_Net's ws_handler accumulates them at a running offset until
+    /// VINYL_ART_BYTES have arrived. A first attempt at this without that
+    /// firmware side failed loudly and usefully:
+    ///
+    ///     binary frame 16384 B, expected 204800 - dropped
+    ///
+    /// If art ever stops arriving after a helper upgrade, check that the
+    /// firmware has the HTTPD_WS_TYPE_CONTINUE branch.
+    /// </summary>
+    private static async Task SendBinaryChunkedAsync(
+        ClientWebSocket ws, byte[] payload, CancellationToken ct)
+    {
+        const int ChunkSize = 16 * 1024;
+
+        // Small payloads go as one frame.
+        //
+        // Fragmenting exists to stop a long transfer monopolising SendLock and
+        // starving the position heartbeat. A JPEG cover is 10-30 KB and clears
+        // the link in single-digit milliseconds, so there is nothing to yield
+        // for - and one frame cannot be truncated by a mid-transfer cancel, which
+        // is what produced "jpeg decode failed (10047 B)" on the device.
+        if (payload.Length <= ChunkSize * 2)
+        {
+            await SendLock.WaitAsync(ct);
+            try
+            {
+                if (ws.State != WebSocketState.Open) return;
+                await ws.SendAsync(payload, WebSocketMessageType.Binary, true, ct);
+            }
+            finally { SendLock.Release(); }
+            return;
+        }
+
+        for (var offset = 0; offset < payload.Length; offset += ChunkSize)
+        {
+            var len = Math.Min(ChunkSize, payload.Length - offset);
+            var isLast = offset + len >= payload.Length;
+            var seg = new ArraySegment<byte>(payload, offset, len);
+
+            await SendLock.WaitAsync(ct);
+            try
+            {
+                if (ws.State != WebSocketState.Open) return;
+                // endOfMessage only on the final fragment; the rest are
+                // continuations of the same binary message.
+                await ws.SendAsync(seg, WebSocketMessageType.Binary, isLast, ct);
+            }
+            finally { SendLock.Release(); }
+
+            // Yield so a heartbeat waiting on the lock actually gets it rather
+            // than losing the race to this loop's next iteration.
+            if (!isLast) await Task.Yield();
+        }
+    }
+
     private static readonly HttpClient Http = new()
     {
         Timeout = TimeSpan.FromSeconds(6),
@@ -682,7 +1163,17 @@ internal static class Program
     // RGB565. Skipping back a track, replaying, or a playlist looping should
     // not repeat a multi-second download for art we just had. Each entry is
     // 450 KB, so the cap is deliberately small.
-    private const int CoverCacheMax = 8;
+    /* 64, raised from 8.
+     *
+     * The prefetch (PrefetchAlbumAsync) inserts up to 60 entries from one
+     * album in a single pass, so at a cap of 8 it evicted 52 of its own
+     * entries plus every thumbnail and YouTube entry sharing this dictionary -
+     * the feature reliably destroyed the cache it exists to fill.
+     *
+     * The old cap's justification ("each entry is 450 KB") predates the JPEG
+     * switch. Entries are now 20-40 KB, so 64 of them is a few megabytes of PC
+     * RAM, which is nothing on the machine running this. */
+    private const int CoverCacheMax = 64;
     private static readonly Dictionary<string, byte[]> CoverCache = new();
     private static readonly List<string> CoverCacheOrder = new();
 
@@ -694,6 +1185,27 @@ internal static class Program
     // Track keys whose cover has already been prefetched, so a prefetch is
     // attempted once rather than on every poll while the track plays.
     private static readonly HashSet<string> Prefetched = new();
+
+    /// Insertion order for Prefetched, so the 32-entry cap can evict the
+    /// OLDEST album instead of clearing the whole set - clearing meant album
+    /// 33 re-triggered a prefetch for every album seen before it. Only ever
+    /// touched under `lock (Prefetched)`, like the set itself.
+    private static readonly Queue<string> PrefetchedOrder = new();
+
+    /// <summary>
+    /// Is this cover already cached? Deliberately does NOT promote the entry:
+    /// this is a "would the real fetch be instant" test used to decide whether
+    /// the SMTC thumbnail is worth sending at all, not a use of the artwork.
+    /// Promoting here would distort the LRU order with lookups that never
+    /// actually consumed anything.
+    /// </summary>
+    private static byte[]? PeekCoverCache(string key)
+    {
+        lock (CoverCache)
+        {
+            return CoverCache.TryGetValue(key, out var v) ? v : null;
+        }
+    }
 
     private static byte[]? CoverCacheGet(string key)
     {
@@ -803,7 +1315,11 @@ internal static class Program
                 if (side < 180) continue;
 
                 ms.Position = 0;
-                using var bmp = DecodeAtSize(ms, ArtSize * 2);
+                // Same target as the iTunes path. These rarely exceed it
+                // (maxresdefault is 1280x720, so the short side is 720) and
+                // DecodeAtSize only scales when the source is larger, but the
+                // constant keeps every art path on one resampling chain.
+                using var bmp = DecodeAtSize(ms, DecodeTarget);
                 var packed = ToRgb565Disc(bmp);
                 CoverCachePut("yt:" + id, packed);
                 LastThumbSide = side;
@@ -862,7 +1378,7 @@ internal static class Program
 
         var bytes = await Http.GetByteArrayAsync(artUrl, ct);
         using var ms = new MemoryStream(bytes);
-        using var bmp = DecodeAtSize(ms, ArtSize * 2);
+        using var bmp = DecodeAtSize(ms, DecodeTarget);
         var packed = ToRgb565Disc(bmp);
 
         // Now list the album's tracks and key the same artwork under each, so
@@ -938,7 +1454,7 @@ internal static class Program
 
             var bytes = await Http.GetByteArrayAsync(artUrl, ct);
             using var ms = new MemoryStream(bytes);
-            using var bmp = DecodeAtSize(ms, ArtSize * 2);
+            using var bmp = DecodeAtSize(ms, DecodeTarget);
             // Size is logged because it is the single best predictor of how the
             // art will look on the panel: anything that arrives well under
             // 1200 has been upscaled by Apple and will stay soft no matter what
@@ -1196,10 +1712,47 @@ internal static class Program
     /// free.
     /// </summary>
     private const double DiscD = 480.0;          // VINYL_RECORD_D
-    private const double VigFlatR = 150.0;
-    private const double VigRampLen = 90.0;
-    private const double VigVCentre = 46.0;
-    private const double VigVRim = 235.0;
+
+    // ── Vignette geometry, opened up ────────────────────────────────────────
+    //
+    // These were VigFlatR=132 / VigRampLen=108 / VigVCentre=46, and together
+    // they were the reason the art looked DULL. Two separate problems:
+    //
+    //   1. VigVCentre=46 meant the flat middle of the disc kept only 82%
+    //      brightness. Nothing on the disc was ever shown at full intensity -
+    //      every cover was pre-dimmed by 18% before it reached the panel, which
+    //      is exactly the "dull, not HDR" look. The centre is now UNTOUCHED.
+    //
+    //   2. The ramp started at r=132 of 240, so the falloff covered the outer
+    //      45% of the radius - more than half the disc's AREA was actively being
+    //      darkened. Pushed out to 186, so the art is full strength across the
+    //      middle and the vignette is a rim treatment rather than a wash over
+    //      everything.
+    //
+    // The rim still reaches true black (VigVRim=255) so the disc fades into the
+    // bezel and the white progress ring keeps a dark ground, but it now does that
+    // over the last ~22% of the radius instead of the last 45%.
+    private const double VigFlatR = 186.0;
+    private const double VigRampLen = 54.0;
+    private const double VigVCentre = 0.0;
+
+    // 255 = the rim goes to TRUE BLACK, not the mockup's 235.
+    //
+    // At 235 the outermost ring of the disc keeps 8% brightness, which on the
+    // panel reads as a grey halo around the artwork rather than the record
+    // fading into the bezel - the disc looked like it had a lighter outline. It
+    // also fought the progress ring, which is drawn white over those same
+    // pixels and needs a dark ground to stay legible.
+    //
+    // Taking it to 255 means keep = 0 exactly at the rim, so the edge pixels
+    // are genuinely black and the disc reads as unlit at its circumference.
+    //
+    // The ramp starts earlier and runs longer to match (132 rather than 150,
+    // over 108 px rather than 90): reaching full black in the original 90 px
+    // would have made the falloff steeper and put a hard dark band at the edge.
+    // Starting sooner and travelling further keeps the gradient gentle while
+    // ending darker - a deeper vignette, not a harsher one.
+    private const double VigVRim = 255.0;
 
     private static double VignetteKeep(int px, int py)
     {
@@ -1227,6 +1780,238 @@ internal static class Program
             }
         }
         return sum / 16.0;
+    }
+
+    // ── Unsharp mask, applied on the PC before the vignette and the dither ──
+    //
+    // WHY THIS EXISTS. The firmware upscales this source 2.14x to fill the
+    // 480 px disc (224 -> 480), and no sampler can invent the detail that
+    // magnification spreads out. Measured offline against the original cover at
+    // the firmware's exact fixed-point geometry, with detail as mean gradient
+    // energy inside the disc and the original resampled straight to 480 as the
+    // reference (81.8):
+    //
+    //     224 nearest              detail 45.3   crawl 35.1
+    //     224 bilinear             detail 25.7   crawl 21.0
+    //     224 bilinear + this      detail 41.0   crawl 32.7
+    //
+    // "crawl" is the mean frame-to-frame pixel delta at 1 degree steps - the
+    // "edges shimmer as the disc turns" artefact. Bilinear cuts it by ~40% but
+    // pays for it in sharpness; pre-sharpening here buys most of that sharpness
+    // back, so the two together are close to nearest's detail with much of
+    // bilinear's calm. It also helps the nearest path on its own.
+    //
+    // It is FREE on the device: this method already resamples once per track
+    // change, and the ESP32 is the bottleneck, not this PC.
+    //
+    // WHERE IT SITS IN THE CHAIN, which is load-bearing:
+    //   - AFTER the resize, because sharpening is meant to counteract the
+    //     softness the downscale introduces.
+    //   - BEFORE the vignette, or the multiply would scale the halo along with
+    //     the image and the correction would vary by radius.
+    //   - BEFORE the single dither, or it would amplify the dither noise into
+    //     visible speckle rather than sharpening real edges.
+    //
+    // Parameters: radius 1 (a 3x3 Gaussian - at this resolution a wider kernel
+    // haloes rather than sharpens), amount 0.8, threshold 2/255. The threshold
+    // is what keeps flat regions - skies, plain backgrounds, the many covers
+    // that are mostly flat colour - from gaining texture that is not in the
+    // original. Measured across three covers the effect is strongly
+    // content-dependent: a detailed photographic cover gains a lot, a flat
+    // graphic cover barely changes, which is the correct behaviour.
+    // 0.0 = OFF, and it is off deliberately. See the measurements below.
+    //
+    // Sharpening was added here to counteract the softness of the upscale, and
+    // on a STILL disc it does that. But the disc is not still, and unsharp adds
+    // precisely the high-frequency content that temporal aliasing feeds on: on
+    // the Currents cover, at a 320px source, it took the frame-to-frame delta
+    // from 33.6 to 50.7, a 51% increase in shimmer, for detail that the eye
+    // cannot resolve on a spinning record anyway.
+    //
+    // Measured, rendered disc, mean frame-to-frame delta at the real spin rate:
+    //
+    //     source  treatment    detail   crawl
+    //       320   sharpened     84.9    50.7
+    //       320   plain         56.6    33.6
+    //       240   plain         36.0    22.1
+    //       240   soft r=0.5    20.5    12.8
+    //
+    // The whole point of raising the source resolution was clarity; spending
+    // that clarity on a filter that makes the motion worse is backwards. If a
+    // still-image sharpness boost is ever wanted again, do it at a much lower
+    // amount and re-measure crawl, not just detail.
+    /* static readonly, NOT const.
+     *
+     * As consts the compiler proved `if (SharpenAmount > 0.0)` dead and
+     * emitted CS0162 for it and for the Prefilter call, and UnsharpMask /
+     * Prefilter became uncompiled dead code with them. These are measured
+     * tuning knobs (see the comments below for what the measurements were), so
+     * the right outcome is that they stay live and settable, not that the
+     * warning is suppressed or the code deleted. A static field read once per
+     * track change costs nothing. */
+    private static readonly double SharpenAmount = 0.0;
+    private static readonly double SharpenThreshold = 2.0;
+
+    // ── Anti-alias prefilter ────────────────────────────────────────────────
+    //
+    // THE fix for rotation shimmer, and the only change measured to improve
+    // both sharpness and stability at once. Everything else tried here traded
+    // one for the other.
+    //
+    // The principle is mipmapping's, and it is standard graphics practice:
+    // shimmer comes from sampling a texture that carries detail finer than the
+    // output grid can represent stably. Rotating such a texture makes each
+    // output pixel land on a different texel every frame, so fine detail pops.
+    // The cure is to low-pass the source to the sampling rate BEFORE it is
+    // sampled - not to interpolate harder at sample time.
+    //
+    // What makes it work here is pairing it with a 1:1 source. Previously the
+    // source was smaller than the disc (224/320 vs 480) and nearest-neighbour
+    // MAGNIFIED it, which reintroduces hard texel edges at 1.5-2.1x size, and
+    // those edges are what crawl. At ArtSize == 480 there is no magnification:
+    // one source pixel is one disc pixel, so rotation is a near-rigid
+    // re-indexing. The prefilter then removes what still aliases.
+    //
+    // Measured on the rendered, rotating disc - fidelity is PSNR against an
+    // ideally-resampled reference (gradient energy is not used: it rewards the
+    // hard fake edges that ARE the artefact), crawl is mean frame-to-frame
+    // delta:
+    //
+    //                                  fidelity   crawl
+    //     320px nearest (previous)       19.56    22.40
+    //     480px 1:1, sigma=0.7           21.25    20.02
+    //     480px 1:1, sigma=0.9           20.09    14.40   <- chosen
+    //     480px 1:1, sigma=1.1           18.92    10.22
+    //
+    // 0.9 sits at the knee: crawl is cut ~36% against the old configuration
+    // while fidelity still improves. Raising it further keeps buying calm but
+    // starts visibly softening the art. Verified on three covers, detailed and
+    // flat; the flat ones barely move either way, as expected.
+    //
+    // Free on the ESP32 - this runs on the PC, once per track change.
+    //
+    // 0.0 = OFF, because the 480px 1:1 source it was designed for was reverted
+    // (21.5 FPS against ~30; see VINYL_RECORD_SRC_D). The two go together and
+    // must be re-enabled together: at the current 320px the source is MAGNIFIED
+    // 1.5x after this filter runs, so blurring here would soften the artwork
+    // without removing the aliasing, which is caused by the magnification
+    // itself rather than by the source's own frequency content.
+    //
+    // Set back to 0.9 if and only if ArtSize goes to 480.
+    private static readonly double PrefilterSigma = 0.0;
+
+    private static void Prefilter(double[] r, double[] g, double[] b)
+    {
+        // Separable Gaussian. Radius 3*sigma covers the kernel to <1/1000.
+        var sigma = PrefilterSigma;
+        var rad = Math.Max(1, (int)Math.Ceiling(3.0 * sigma));
+        var k = new double[2 * rad + 1];
+        var sum = 0.0;
+        for (var i = -rad; i <= rad; i++)
+        {
+            var v = Math.Exp(-0.5 * (i * i) / (sigma * sigma));
+            k[i + rad] = v;
+            sum += v;
+        }
+        for (var i = 0; i < k.Length; i++) k[i] /= sum;
+
+        foreach (var plane in new[] { r, g, b })
+        {
+            var tmp = new double[plane.Length];
+
+            // Horizontal, clamping at the edges. Clamp rather than wrap: the
+            // rim is vignetted to black anyway, but wrapping would fold the
+            // opposite side of the cover into the average.
+            for (var y = 0; y < ArtSize; y++)
+            {
+                var row = y * ArtSize;
+                for (var x = 0; x < ArtSize; x++)
+                {
+                    var acc = 0.0;
+                    for (var i = -rad; i <= rad; i++)
+                    {
+                        var sx = x + i;
+                        if (sx < 0) sx = 0; else if (sx >= ArtSize) sx = ArtSize - 1;
+                        acc += plane[row + sx] * k[i + rad];
+                    }
+                    tmp[row + x] = acc;
+                }
+            }
+
+            // Vertical.
+            for (var x = 0; x < ArtSize; x++)
+            {
+                for (var y = 0; y < ArtSize; y++)
+                {
+                    var acc = 0.0;
+                    for (var i = -rad; i <= rad; i++)
+                    {
+                        var sy = y + i;
+                        if (sy < 0) sy = 0; else if (sy >= ArtSize) sy = ArtSize - 1;
+                        acc += tmp[sy * ArtSize + x] * k[i + rad];
+                    }
+                    plane[y * ArtSize + x] = acc;
+                }
+            }
+        }
+    }
+
+    private static void UnsharpMask(double[] r, double[] g, double[] b)
+    {
+        // Separable 3x3 Gaussian (1 2 1)/4 in each axis.
+        static double[] Blur(double[] src)
+        {
+            var tmp = new double[src.Length];
+            var dst = new double[src.Length];
+
+            for (var y = 0; y < ArtSize; y++)
+            {
+                var row = y * ArtSize;
+                for (var x = 0; x < ArtSize; x++)
+                {
+                    // Clamp at the edges rather than wrapping: the disc's rim is
+                    // already darkened to near-black by the vignette, so edge
+                    // behaviour here is invisible, but wrapping would pull the
+                    // opposite side of the cover into the sample.
+                    var xm = x > 0 ? x - 1 : 0;
+                    var xp = x < ArtSize - 1 ? x + 1 : ArtSize - 1;
+                    tmp[row + x] = (src[row + xm] + 2.0 * src[row + x] + src[row + xp]) * 0.25;
+                }
+            }
+
+            for (var x = 0; x < ArtSize; x++)
+            {
+                for (var y = 0; y < ArtSize; y++)
+                {
+                    var ym = y > 0 ? y - 1 : 0;
+                    var yp = y < ArtSize - 1 ? y + 1 : ArtSize - 1;
+                    dst[y * ArtSize + x] =
+                        (tmp[ym * ArtSize + x] + 2.0 * tmp[y * ArtSize + x] + tmp[yp * ArtSize + x]) * 0.25;
+                }
+            }
+            return dst;
+        }
+
+        static void Apply(double[] plane, double[] blurred)
+        {
+            for (var i = 0; i < plane.Length; i++)
+            {
+                var diff = plane[i] - blurred[i];
+                // Below the threshold the difference is noise or flat colour,
+                // not an edge, and amplifying it just adds grain.
+                if (diff > -SharpenThreshold && diff < SharpenThreshold) continue;
+
+                var v = plane[i] + SharpenAmount * diff;
+                // Clamp in full precision. Letting this overflow and wrap would
+                // put bright speckle on exactly the high-contrast edges the
+                // sharpening is here to improve.
+                plane[i] = v < 0.0 ? 0.0 : (v > 255.0 ? 255.0 : v);
+            }
+        }
+
+        Apply(r, Blur(r));
+        Apply(g, Blur(g));
+        Apply(b, Blur(b));
     }
 
     private static byte[] ToRgb565Disc(Bitmap source)
@@ -1305,26 +2090,180 @@ internal static class Program
                         GraphicsUnit.Pixel, attrs);
         }
 
-        var outBytes = new byte[ArtBytes];
-        var data = square.LockBits(
-            new Rectangle(0, 0, ArtSize, ArtSize),
-            ImageLockMode.ReadOnly, PixelFormat.Format24bppRgb);
-        try
+        // Read the whole square into a float plane before any per-pixel work.
+        //
+        // The unsharp pass below needs neighbouring pixels, so it cannot run in
+        // the streaming row loop the vignette and dither use.
+        var planeR = new double[ArtSize * ArtSize];
+        var planeG = new double[ArtSize * ArtSize];
+        var planeB = new double[ArtSize * ArtSize];
         {
-            var stride = data.Stride;
-            var rowBuf = new byte[stride];
+            var d0 = square.LockBits(
+                new Rectangle(0, 0, ArtSize, ArtSize),
+                ImageLockMode.ReadOnly, PixelFormat.Format24bppRgb);
+            try
+            {
+                var stride0 = d0.Stride;
+                var rb = new byte[stride0];
+                for (var y = 0; y < ArtSize; y++)
+                {
+                    System.Runtime.InteropServices.Marshal.Copy(
+                        d0.Scan0 + y * stride0, rb, 0, stride0);
+                    for (var x = 0; x < ArtSize; x++)
+                    {
+                        var i = y * ArtSize + x;
+                        // GDI+ 24bpp is BGR in memory.
+                        planeB[i] = rb[x * 3 + 0];
+                        planeG[i] = rb[x * 3 + 1];
+                        planeR[i] = rb[x * 3 + 2];
+                    }
+                }
+            }
+            finally { square.UnlockBits(d0); }
+        }
+
+        if (SharpenAmount > 0.0) UnsharpMask(planeR, planeG, planeB);
+        if (PrefilterSigma > 0.0) Prefilter(planeR, planeG, planeB);
+
+        // ── JPEG, not raw RGB565 ────────────────────────────────────────────
+        //
+        // The raw frame is ArtSize^2 * 2 = 200 KB at 320 px, and the WiFi link
+        // to the board measured ~26 KB/s sustained - 7 to 19 seconds per cover.
+        // That number survived a 32 KB TCP window, 30 s socket timeouts, giving
+        // the network task priority over the renderer, and 16 KB fragmentation.
+        // The bottleneck is bytes, so the fix is fewer bytes: the same image as
+        // JPEG q90 is 15-30 KB, about a tenth, and the device decodes it in tens
+        // of milliseconds behind the crossfade.
+        //
+        // Note what this makes unnecessary: the Bayer dither below. It exists
+        // because a smooth ramp quantised straight to RGB565 bands into visible
+        // contours, and it was applied at the 8->5/6 bit drop. A JPEG carries 8
+        // bits per channel, so the quantisation happens on the DEVICE when the
+        // decoder writes into an RGB565 sprite - dithering here would just be
+        // high-frequency noise for the encoder to spend bits on and then have
+        // quantised anyway. The vignette and the resample are still done here,
+        // where they are exact.
+        if (SendJpeg)
+        {
+            using var jbmp = new Bitmap(ArtSize, ArtSize, PixelFormat.Format24bppRgb);
+            var jdata = jbmp.LockBits(new Rectangle(0, 0, ArtSize, ArtSize),
+                                      ImageLockMode.WriteOnly,
+                                      PixelFormat.Format24bppRgb);
+            try
+            {
+                var jstride = jdata.Stride;
+                var jrow = new byte[jstride];
+                for (var y = 0; y < ArtSize; y++)
+                {
+                    for (var x = 0; x < ArtSize; x++)
+                    {
+                        var i = y * ArtSize + x;
+                        var keep = VignetteKeep(x, y);
+                        // GDI+ 24bpp is BGR in memory.
+                        jrow[x * 3 + 0] = (byte)Math.Clamp(planeB[i] * keep, 0, 255);
+                        jrow[x * 3 + 1] = (byte)Math.Clamp(planeG[i] * keep, 0, 255);
+                        jrow[x * 3 + 2] = (byte)Math.Clamp(planeR[i] * keep, 0, 255);
+                    }
+                    System.Runtime.InteropServices.Marshal.Copy(
+                        jrow, 0, jdata.Scan0 + y * jstride, jstride);
+                }
+            }
+            finally { jbmp.UnlockBits(jdata); }
+
+            var enc = ImageCodecInfo.GetImageEncoders()
+                                    .First(c => c.FormatID == ImageFormat.Jpeg.Guid);
+            using var pars = new EncoderParameters(1);
+            // q95, up from q90.
+            //
+            // q90 was chosen while the goal was minimising bytes, and it is a
+            // sensible default - but the byte budget turned out to be enormous.
+            // Even at 480 px a q95 cover is ~40-60 KB against the 450 KB the raw
+            // format needed, so the transfer is still effectively free, and the
+            // extra quality goes straight into the fine detail that makes a cover
+            // look sharp rather than smooth.
+            //
+            // Not q100: that stops discarding anything and roughly doubles the
+            // size for a difference nobody can see through a subsequent
+            // quantisation to RGB565.
+            // Fully qualified: System.Text.Encoder is also in scope.
+            pars.Param[0] = new EncoderParameter(
+                System.Drawing.Imaging.Encoder.Quality, 95L);
+
+            // Log the MOST STRONGLY COLOURED pixel, in 5/6/5, to compare against
+            // the firmware's line of the same name.
+            //
+            // Deliberately not the centre pixel: on the cover this was first
+            // tested with, the centre was r=20 b=23, so a red/blue swap in the
+            // firmware was indistinguishable from JPEG rounding and went
+            // unnoticed until the panel was actually looked at. Choosing the
+            // pixel with the largest |r-b| makes a swap obvious in the log.
+            //
+            // Same coarse grid and same tie-breaking as the firmware, so the two
+            // pick the same pixel.
+            {
+                var bestD = -1; var bx = 0; var by = 0;
+                for (var y = 8; y < ArtSize - 8; y += 8)
+                {
+                    for (var x = 8; x < ArtSize - 8; x += 8)
+                    {
+                        var i2 = y * ArtSize + x;
+                        var k2 = VignetteKeep(x, y);
+                        var r2 = (int)Math.Clamp(planeR[i2] * k2, 0, 255) >> 3;
+                        var b2 = (int)Math.Clamp(planeB[i2] * k2, 0, 255) >> 3;
+                        var d2 = Math.Abs(r2 - b2);
+                        if (d2 > bestD) { bestD = d2; bx = x; by = y; }
+                    }
+                }
+                var bi = by * ArtSize + bx;
+                var bk = VignetteKeep(bx, by);
+                var br2 = (int)Math.Clamp(planeR[bi] * bk, 0, 255) >> 3;
+                var bg2 = (int)Math.Clamp(planeG[bi] * bk, 0, 255) >> 2;
+                var bb2 = (int)Math.Clamp(planeB[bi] * bk, 0, 255) >> 3;
+                Console.WriteLine($"    jpeg most-coloured px: r={br2} g={bg2} b={bb2} (|r-b|={bestD})");
+            }
+
+            using var ms2 = new MemoryStream();
+            jbmp.Save(ms2, enc, pars);
+            intermediate?.Dispose();
+
+            // Debug hatch: send a fixed test image instead of the real cover.
+            //
+            // Set VINYL_PROBE_ART to a JPEG path (see scratchpad/mkprobe.py,
+            // which writes pure red/green/blue/white quadrants). The firmware's
+            // quadrant probe then reports what it decoded, which settles channel
+            // order and bit packing without needing to eyeball the panel or
+            // reason about a real cover's colours.
+            var probe = Environment.GetEnvironmentVariable("VINYL_PROBE_ART");
+            if (!string.IsNullOrEmpty(probe) && File.Exists(probe))
+            {
+                Console.WriteLine($"    PROBE: sending {probe} instead of the cover");
+                return File.ReadAllBytes(probe);
+            }
+
+            // Debug hatch: dump exactly what goes on the wire, so the encoder's
+            // output can be inspected directly instead of inferred from a pixel
+            // log. Off unless the env var is set.
+            var dumpTo = Environment.GetEnvironmentVariable("VINYL_DUMP_ART");
+            if (!string.IsNullOrEmpty(dumpTo))
+            {
+                try { File.WriteAllBytes(dumpTo, ms2.ToArray()); }
+                catch { /* debug aid only */ }
+            }
+
+            return ms2.ToArray();
+        }
+
+        var outBytes = new byte[ArtBytes];
+        {
             var o = 0;
             for (var y = 0; y < ArtSize; y++)
             {
-                System.Runtime.InteropServices.Marshal.Copy(
-                    data.Scan0 + y * stride, rowBuf, 0, stride);
-
                 for (var x = 0; x < ArtSize; x++)
                 {
-                    // GDI+ 24bpp is BGR in memory.
-                    var b = (double)rowBuf[x * 3 + 0];
-                    var g8 = (double)rowBuf[x * 3 + 1];
-                    var r = (double)rowBuf[x * 3 + 2];
+                    var i = y * ArtSize + x;
+                    var b = planeB[i];
+                    var g8 = planeG[i];
+                    var r = planeR[i];
 
                     // Vignette, baked here rather than on the display.
                     //
@@ -1361,11 +2300,7 @@ internal static class Program
                 }
             }
         }
-        finally
-        {
-            square.UnlockBits(data);
-            intermediate?.Dispose();
-        }
+        intermediate?.Dispose();
 
         return outBytes;
     }

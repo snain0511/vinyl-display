@@ -11,6 +11,8 @@ idf_component_register(
                               "Vinyl_UI/Vinyl_UI.c"
                               "Vinyl_UI/Vinyl_Record.cpp"
                               "Vinyl_UI/Vinyl_Text.c"
+                              "Vinyl_UI/Vinyl_Boot.cpp"
+                              "Vinyl_UI/Vinyl_Lottie.c"
                               "Touch_Driver/GT911.c"
                               "Net/Vinyl_Net.c"
                               "Button_Driver/multi_button.c"

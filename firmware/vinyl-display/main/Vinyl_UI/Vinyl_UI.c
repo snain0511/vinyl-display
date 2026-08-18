@@ -1,6 +1,7 @@
 #include "Vinyl_UI.h"
 #include "Vinyl_Record.h"
 #include "Vinyl_Text.h"
+#include "Vinyl_Boot.h"
 
 #include <string.h>
 #include <stdlib.h>
@@ -425,9 +426,23 @@ static void screen_event_cb(lv_event_t *e)
     const lv_coord_t adx = LV_ABS(dx);
     const lv_coord_t ady = LV_ABS(dy);
 
-    /* Horizontal intent only: ignore drags that are mostly vertical. */
-    if (adx > VINYL_SWIPE_MIN_PX && adx > ady) {
-        if (cmd_cb) cmd_cb(dx > 0 ? VINYL_CMD_PREV : VINYL_CMD_NEXT);
+    /* Horizontal intent only: ignore drags that are mostly vertical.
+     *
+     * DIRECTION: swipe RIGHT (dx > 0) = NEXT, swipe LEFT = PREVIOUS.
+     *
+     * This is a deliberate reversal of what was here. The old mapping sent
+     * PREV on a rightward swipe, on the "carousel" model where dragging right
+     * pulls the previous item into view. The requested behaviour - and the
+     * more common one on music players, where a swipe is a fling in the
+     * direction of travel rather than a drag of a filmstrip - is the opposite.
+     *
+     * Also requires the gesture to be reasonably horizontal (adx > 2x ady, not
+     * merely adx > ady), so a diagonal drag toward the rim of a ROUND display
+     * does not register as a skip. On a circular panel there is no edge to
+     * brace a finger against, and shallow diagonals were the common accidental
+     * trigger. */
+    if (adx > VINYL_SWIPE_MIN_PX && adx > ady * 2) {
+        if (cmd_cb) cmd_cb(dx > 0 ? VINYL_CMD_NEXT : VINYL_CMD_PREV);
         return;
     }
 
@@ -438,7 +453,7 @@ static void screen_event_cb(lv_event_t *e)
      * PC last reported, and those two numbers are only meaningful side by side
      * at the moment the arc looks wrong. A gesture keeps it reachable without a
      * rebuild when the fault shows up. */
-    if (ady > VINYL_SWIPE_MIN_PX && ady > adx) {
+    if (ady > VINYL_SWIPE_MIN_PX && ady > adx * 2) {
         Vinyl_Record_SetRingDebug(!Vinyl_Record_GetRingDebug());
         return;
     }
@@ -630,6 +645,27 @@ void Vinyl_UI_SetAlbumArt(const uint8_t *rgb565, size_t len)
 {
     if (art_buf == NULL || rgb565 == NULL) return;
 
+    /* JPEG or raw RGB565?
+     *
+     * The helper sends JPEG now because the raw frame is 200 KB and the link
+     * measured ~26 KB/s, i.e. 7-19 s per cover; the same image as JPEG is
+     * 15-30 KB. Detected by the SOI marker rather than by a header field so an
+     * older helper sending raw bytes keeps working unchanged. */
+    if (len >= 2 && rgb565[0] == 0xFF && rgb565[1] == 0xD8) {
+        if (Vinyl_Record_Ready()) {
+            if (Vinyl_Record_SetArtJpeg(rgb565, len)) {
+                have_art = true;
+                /* The JPEG branch is the live path - the helper has sent JPEG
+                 * since the transport rework - so this is where the boot
+                 * state machine normally learns that artwork exists. A failed
+                 * decode deliberately does NOT signal: the previous cover is
+                 * still on screen and the connecting state should persist. */
+                Vinyl_Boot_SetArtReady(true);
+            }
+        }
+        return;
+    }
+
     if (len != VINYL_ART_BYTES) {
         ESP_LOGW(VINYL_TAG, "art size %u B, expected %u B — ignoring",
                  (unsigned)len, (unsigned)VINYL_ART_BYTES);
@@ -652,6 +688,11 @@ void Vinyl_UI_SetAlbumArt(const uint8_t *rgb565, size_t len)
     if (Vinyl_Record_Ready()) {
         Vinyl_Record_SetArt((const uint16_t *)rgb565);
         have_art = true;
+        /* Real artwork, off the wire - not the placeholder disc. This is the
+         * signal the boot state machine waits on, and it is reported here
+         * rather than inside the record precisely because the record cannot
+         * tell the two apart. */
+        Vinyl_Boot_SetArtReady(true);
     }
     return;
 

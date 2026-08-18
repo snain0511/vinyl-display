@@ -496,6 +496,11 @@ void LCD_Init(void)
 #else
         .num_fbs = EXAMPLE_LCD_NUM_FB,
 #if CONFIG_EXAMPLE_USE_BOUNCE_BUFFER
+        /* 10 rows. 20 was tried and reverted: it doubled the internal-SRAM cost
+         * to 19 KB, and with the 96 KB WiFi reserve that left only ~25 KB free
+         * after boot - FPS fell from ~28 to ~22 and it did nothing measurable
+         * for the art transfer, which turned out to be a scheduling problem
+         * rather than an interrupt-rate one (see Vinyl_Render_Task in main.c). */
         .bounce_buffer_size_px = 10 * EXAMPLE_LCD_H_RES,
 #endif
 #endif

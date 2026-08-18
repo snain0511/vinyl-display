@@ -16,6 +16,7 @@
 #define VINYL_MDNS_HOST "vinyl"
 #include "cJSON.h"
 #include "lvgl.h"
+#include "Vinyl_Boot.h"
 
 static const char *NET_TAG = "VinylNet";
 
@@ -28,6 +29,49 @@ static vinyl_track_t     staged_track;
 static bool              staged_track_pending;
 static uint8_t          *staged_art;             /* VINYL_ART_BYTES, PSRAM */
 static bool              staged_art_pending;
+
+/* Length of the staged payload, and whether it is JPEG rather than raw RGB565.
+ *
+ * The art used to be exactly VINYL_ART_BYTES of packed RGB565 and the handler
+ * length-checked against that. It now accepts JPEG too, which is variable
+ * length, so the size has to travel with the buffer.
+ *
+ * Why JPEG: at 320 px the raw frame is 200 KB and measured 7-19 SECONDS over
+ * WiFi (~26 KB/s sustained, repeatedly, after TCP window, socket timeout, task
+ * priority and fragmentation fixes all failed to move it). The same cover as
+ * JPEG is 15-30 KB - roughly a tenth - so the transfer finishes in well under a
+ * second even at that throughput. The cost is an on-device decode, which is
+ * ~40-80 ms once per track change and hides behind the crossfade.
+ *
+ * This reverses decisions.md #3 ("raw RGB565, zero on-device decode"). That
+ * decision was made when art was 450 KB and the ESP32 was the bottleneck; the
+ * bottleneck is now demonstrably the link, and a decode that costs 60 ms to
+ * save 6 seconds of transfer is the opposite trade. */
+static size_t            staged_art_len;
+static bool              staged_art_is_jpeg;
+
+/* Second art buffer, so the WS handler and the LVGL bridge never share one.
+ *
+ * There is a real race with a single buffer, and it produced two symptoms that
+ * looked like transport faults but were not:
+ *
+ *     art size 46149 B, expected 460800 B - ignoring
+ *     art: truncated jpeg (49266 B, no EOI) - discarded
+ *
+ * The bridge passes `staged_art` to Vinyl_UI_SetAlbumArt OUTSIDE the lock (it
+ * has to - the decode takes ~300 ms and calls into LVGL, which must not run
+ * under a mutex). Meanwhile every track change sends TWO images in quick
+ * succession, the thumbnail then the cover. The second one's fragments were
+ * being written into the very buffer the first one was still being decoded from,
+ * so the JPEG under the decoder had its header overwritten mid-read - no SOI
+ * left to detect, or no EOI where one was expected.
+ *
+ * Double-buffering removes the sharing entirely: the handler always fills the
+ * buffer the bridge is NOT reading. `art_write` is the handler's, and they swap
+ * when a complete image is published. */
+static uint8_t          *staged_art_b;      /* second buffer, same size */
+static uint8_t          *art_write;         /* the one the handler fills */
+static bool              art_in_use;        /* bridge is reading staged_art */
 static bool              any_track_received;
 
 static char              ip_str[20];             /* dotted quad once connected */
@@ -63,11 +107,22 @@ static void bridge_timer_cb(lv_timer_t *t)
     xSemaphoreGive(bridge_lock);
 
     if (apply_art) {
-        /* SetAlbumArt memcpys into its own staging immediately, so holding the
-         * flag through this call (not the lock) is enough: a new frame arriving
-         * mid-copy just re-raises the flag for the next tick. */
-        Vinyl_UI_SetAlbumArt(staged_art, VINYL_ART_BYTES);
+        /* Mark the buffer busy while it is decoded.
+         *
+         * The decode happens outside the lock deliberately: a 480 px JPEG takes
+         * ~300 ms and calls into LVGL, neither of which belongs under a mutex.
+         * art_in_use is what stops the WS handler swapping this buffer out from
+         * under the decoder while that is happening. */
         xSemaphoreTake(bridge_lock, portMAX_DELAY);
+        art_in_use = true;
+        const uint8_t *buf = staged_art;
+        const size_t   n   = staged_art_len;
+        xSemaphoreGive(bridge_lock);
+
+        Vinyl_UI_SetAlbumArt(buf, n);
+
+        xSemaphoreTake(bridge_lock, portMAX_DELAY);
+        art_in_use = false;
         staged_art_pending = false;
         xSemaphoreGive(bridge_lock);
     }
@@ -141,7 +196,7 @@ static void handle_text_frame(const char *payload)
     /* Log every metadata frame as received, before anything downstream can
      * reinterpret it. The ring bug needs to be attributable to either the wire
      * or the firmware, and this is the only place the raw values exist. */
-    ESP_LOGW(NET_TAG, "rx: pos=%lu dur=%lu title='%.24s'",
+    ESP_LOGD(NET_TAG, "rx: pos=%lu dur=%lu title='%.24s'",
              (unsigned long)staged_track.position_ms,
              (unsigned long)staged_track.duration_ms,
              staged_track.title);
@@ -155,6 +210,16 @@ static void handle_text_frame(const char *payload)
     }
     xSemaphoreGive(bridge_lock);
 
+    /* Metadata arriving IS the proof that a helper is connected.
+     *
+     * The GET-handshake branch above also reports this, but keying the boot
+     * state on real received data rather than on the handshake is strictly
+     * more robust: it cannot be missed, it re-arms correctly after a silent
+     * reconnect (the helper redials without the display seeing a CLOSE), and
+     * it is the same condition the rest of the UI already treats as "live".
+     * Idempotent, so calling it per frame costs a comparison. */
+    Vinyl_Boot_SetHelperConnected(true);
+
     cJSON_Delete(root);
 }
 
@@ -164,6 +229,9 @@ static esp_err_t ws_handler(httpd_req_t *req)
         /* Handshake completed. Remember the peer for upstream commands. */
         client_fd = httpd_req_to_sockfd(req);
         ESP_LOGI(NET_TAG, "PC helper connected (fd %d)", client_fd);
+        /* Feeds the boot state machine. Half of the condition that ends the
+         * connecting animation - the other half is the first decoded cover. */
+        Vinyl_Boot_SetHelperConnected(true);
         return ESP_OK;
     }
 
@@ -186,10 +254,44 @@ static esp_err_t ws_handler(httpd_req_t *req)
         return ESP_OK;
     }
 
-    if (frame.type == HTTPD_WS_TYPE_BINARY) {
-        if (frame.len != VINYL_ART_BYTES || staged_art == NULL) {
-            ESP_LOGW(NET_TAG, "binary frame %u B, expected %u — dropped",
-                     (unsigned)frame.len, (unsigned)VINYL_ART_BYTES);
+    /* ── Album art, reassembled from fragments ──────────────────────────────
+     *
+     * The helper sends the art as a sequence of 16 KB WebSocket CONTINUATION
+     * fragments rather than one 200 KB frame, and this is what makes that
+     * possible. It exists to fix a ring freeze, which is worth spelling out
+     * because the connection is not obvious:
+     *
+     * ClientWebSocket allows only one send in flight, so the helper must
+     * serialise the art against its 500 ms position heartbeats. A single
+     * monolithic send held that lock for the entire transfer - measured at 19.3
+     * seconds over WiFi - so no position update reached the display for the
+     * duration. The ring sat frozen and then snapped ~60 s forward.
+     *
+     * Fragmenting lets a heartbeat slip between pieces. But esp_http_server does
+     * NOT reassemble fragmented messages: httpd_ws_recv_frame hands up each
+     * fragment separately, with .final marking the last. The first attempt at
+     * this failed exactly there - "binary frame 16384 B, expected 204800 -
+     * dropped", repeatedly, and the art never arrived.
+     *
+     * So the accumulation happens here. Fragments are appended at art_have until
+     * the total matches VINYL_ART_BYTES, and only then is the frame published.
+     * A single unfragmented frame of the right size still works unchanged, which
+     * keeps this compatible with an older helper. */
+    if (frame.type == HTTPD_WS_TYPE_BINARY || frame.type == HTTPD_WS_TYPE_CONTINUE) {
+        static size_t art_have = 0;      /* bytes accumulated so far */
+
+        /* A fresh BINARY frame starts a new message; CONTINUE extends the one in
+         * progress. Resetting on BINARY means a helper that dies mid-transfer
+         * cannot leave a half-filled buffer that corrupts the next cover. */
+        if (frame.type == HTTPD_WS_TYPE_BINARY) art_have = 0;
+
+        if (art_write == NULL || frame.len == 0 ||
+            art_have + frame.len > VINYL_ART_BYTES) {
+            ESP_LOGW(NET_TAG,
+                     "art fragment %u B at offset %u overruns %u — resetting",
+                     (unsigned)frame.len, (unsigned)art_have,
+                     (unsigned)VINYL_ART_BYTES);
+            art_have = 0;
             /* Drain it so the stream stays framed. */
             uint8_t sink[256];
             size_t left = frame.len;
@@ -201,18 +303,100 @@ static esp_err_t ws_handler(httpd_req_t *req)
             }
             return ESP_OK;
         }
-        frame.payload = staged_art;
-        err = httpd_ws_recv_frame(req, &frame, VINYL_ART_BYTES);
-        if (err != ESP_OK) return err;
-        xSemaphoreTake(bridge_lock, portMAX_DELAY);
-        staged_art_pending = true;
-        xSemaphoreGive(bridge_lock);
+
+        /* Straight into place at the running offset - no intermediate copy. */
+        frame.payload = art_write + art_have;
+        err = httpd_ws_recv_frame(req, &frame, frame.len);
+        if (err != ESP_OK) {
+            art_have = 0;
+            return err;
+        }
+        art_have += frame.len;
+
+        /* When is the image complete?
+         *
+         * Two payload formats now arrive here and they end differently:
+         *
+         *   RAW RGB565 - exactly VINYL_ART_BYTES. Complete when that many bytes
+         *                have accumulated. This also covers a legacy helper that
+         *                sends one unfragmented frame.
+         *   JPEG       - variable length, so only the FIN flag says it is done.
+         *
+         * frame.final is the general answer and the byte count is the fallback
+         * for the legacy case, so both are checked. */
+        const bool is_jpeg = (art_have >= 2 &&
+                              art_write[0] == 0xFF && art_write[1] == 0xD8);
+
+        /* For JPEG, require BOTH the FIN flag and a valid EOI marker.
+         *
+         * frame.final alone is not enough. A 10047 B payload was published and
+         * failed to decode ("jpeg decode failed (10047 B)") because the message
+         * was cut short - the sender was cancelled mid-transfer by the
+         * supersede-on-track-change logic, and the fragment that happened to be
+         * in flight carried FIN. Checking that the data actually ENDS in FFD9
+         * catches a truncated image before it reaches the decoder, so the
+         * previous cover stays on screen instead of a failed decode.
+         *
+         * Trailing zero bytes are tolerated: some encoders pad. */
+        bool jpeg_eoi = false;
+        if (is_jpeg && art_have >= 4) {
+            size_t e = art_have;
+            while (e > 2 && art_write[e - 1] == 0x00) e--;   /* skip padding */
+            jpeg_eoi = (art_write[e - 2] == 0xFF && art_write[e - 1] == 0xD9);
+        }
+
+        const bool complete = is_jpeg ? (frame.final && jpeg_eoi)
+                                      : (art_have >= VINYL_ART_BYTES);
+
+        /* A FIN without EOI means the transfer was abandoned. Reset so the next
+         * BINARY frame starts clean rather than appending to a stale prefix. */
+        if (is_jpeg && frame.final && !jpeg_eoi) {
+            ESP_LOGW(NET_TAG, "art: truncated jpeg (%u B, no EOI) - discarded",
+                     (unsigned)art_have);
+            art_have = 0;
+            return ESP_OK;
+        }
+
+        if (complete) {
+            /* Publish by SWAPPING buffers, not by handing over the one we just
+             * filled and carrying on writing into it.
+             *
+             * The bridge decodes outside the lock (a 480 px JPEG takes ~300 ms
+             * and calls into LVGL, which must not run under a mutex), and a
+             * track change sends the thumbnail and the cover back to back. With
+             * one buffer the second image's fragments landed in the buffer the
+             * first was still being decoded from, which is what produced
+             * "art size N B, expected 460800 B" (SOI overwritten) and
+             * "truncated jpeg, no EOI".
+             *
+             * After the swap the handler owns whichever buffer the bridge is not
+             * reading. If the bridge is still busy with the previous image
+             * (art_in_use) there is nowhere safe to swap to, so the new image is
+             * dropped - one skipped cover is better than a corrupted one, and
+             * the next track change resends. */
+            xSemaphoreTake(bridge_lock, portMAX_DELAY);
+            if (art_in_use) {
+                ESP_LOGW(NET_TAG, "art: previous image still decoding - dropped");
+                xSemaphoreGive(bridge_lock);
+                art_have = 0;
+                return ESP_OK;
+            }
+            uint8_t *done      = art_write;
+            art_write          = staged_art;   /* keep filling the other one */
+            staged_art         = done;
+            staged_art_len     = art_have;
+            staged_art_is_jpeg = is_jpeg;
+            staged_art_pending = true;
+            xSemaphoreGive(bridge_lock);
+            art_have = 0;
+        }
         return ESP_OK;
     }
 
     if (frame.type == HTTPD_WS_TYPE_CLOSE) {
         ESP_LOGI(NET_TAG, "PC helper disconnected");
         client_fd = -1;
+        Vinyl_Boot_SetHelperConnected(false);
     }
     return ESP_OK;
 }
@@ -257,11 +441,20 @@ bool Vinyl_Net_TrackReceived(void)
 void Vinyl_Net_Init(void)
 {
     bridge_lock = xSemaphoreCreateMutex();
-    staged_art = heap_caps_malloc(VINYL_ART_BYTES, MALLOC_CAP_SPIRAM);
-    if (staged_art == NULL) {
-        ESP_LOGE(NET_TAG, "no PSRAM for art receive buffer");
+    /* TWO receive buffers, so the WS handler never writes into the image the
+     * LVGL bridge is decoding. See the art_in_use comment above for the race
+     * this closes. 460 KB each at a 480 px source; PSRAM is 8 MB. */
+    staged_art   = heap_caps_malloc(VINYL_ART_BYTES, MALLOC_CAP_SPIRAM);
+    staged_art_b = heap_caps_malloc(VINYL_ART_BYTES, MALLOC_CAP_SPIRAM);
+    art_write    = staged_art_b;
+    if (staged_art == NULL || staged_art_b == NULL) {
+        ESP_LOGE(NET_TAG, "no PSRAM for art receive buffers (%u B x2)",
+                 (unsigned)VINYL_ART_BYTES);
+        /* Fall back to single-buffered: art still arrives, and the race is
+         * only reachable when two images land inside one decode. */
+        if (staged_art == NULL) staged_art = staged_art_b;
+        art_write = staged_art;
     }
-
     /* Applies staged data on the LVGL thread. 50 ms is far faster than the
      * PC's 250 ms position cadence. */
     lv_timer_create(bridge_timer_cb, 50, NULL);
@@ -307,6 +500,34 @@ void Vinyl_Net_Init(void)
     ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &sta));
     ESP_ERROR_CHECK(esp_wifi_start());
 
+    /* Power save OFF. This is the single biggest connection-latency fix, and
+     * it was found by measurement rather than by reading the code.
+     *
+     * The default is WIFI_PS_MIN_MODEM: the radio sleeps between DTIM beacons
+     * and only wakes to check for buffered traffic. That is right for a
+     * battery device and wrong for one on USB power whose whole job is to
+     * react to a PC on the same LAN.
+     *
+     * What made it expensive here is this AP in particular. From the boot log:
+     *
+     *     wifi:AP's beacon interval = 307200 us, DTIM period = 1
+     *
+     * 307 ms between beacons, three times the usual 102 ms. Every inbound
+     * packet that arrives while the radio is asleep waits up to a full beacon
+     * period, and a TCP handshake is several round trips - so the cost lands
+     * repeatedly on exactly the operations that decide how fast the helper
+     * connects. Measured from the PC before this change, TCP connect to the
+     * display took 237 / 405 / 1291 ms on a quiet LAN, where it should be a
+     * handful of milliseconds. DHCP took 2.2 s of the 4.0 s boot.
+     *
+     * The cost is power the board is not trying to save: it runs from USB and
+     * drives a 480x480 backlight, which dwarfs the radio either way. */
+    esp_err_t pserr = esp_wifi_set_ps(WIFI_PS_NONE);
+    if (pserr != ESP_OK) {
+        ESP_LOGW(NET_TAG, "could not disable WiFi power save (%s)",
+                 esp_err_to_name(pserr));
+    }
+
     /* Advertise as vinyl.local so the helper does not need the IP.
      *
      * The address is DHCP-assigned and does move — it has been .130, .124 and
@@ -326,6 +547,26 @@ void Vinyl_Net_Init(void)
 
     httpd_config_t hcfg = HTTPD_DEFAULT_CONFIG();
     hcfg.lru_purge_enable = true;
+
+    /* Socket timeouts, raised from the 5 s default.
+     *
+     * The album art is a single ~200 KB binary frame, and receiving it competes
+     * with a render task that holds core 1 for ~35 ms at a stretch. If a
+     * transfer pauses long enough mid-frame the server decides the peer is dead
+     * and closes the connection; the helper reconnects and resends the whole
+     * cover, which shows up as art that takes several seconds to appear and as
+     * the intermittent disconnects.
+     *
+     * 30 s is far longer than any legitimate transfer needs and costs nothing:
+     * a genuinely dead peer is still reaped, just later, and lru_purge_enable
+     * above means a stuck socket cannot block a new connection. */
+    hcfg.recv_wait_timeout = 30;
+    hcfg.send_wait_timeout = 30;
+
+    /* The handler copies 200 KB into PSRAM and takes the bridge lock; the
+     * default 4 KB stack is thin for that plus LWIP's own frames underneath. */
+    hcfg.stack_size = 8192;
+
     ESP_ERROR_CHECK(httpd_start(&server, &hcfg));
 
     static const httpd_uri_t ws_uri = {

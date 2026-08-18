@@ -74,6 +74,52 @@ CONFIG_LV_MEM_BUF_MAX_NUM=24
 # WebSocket support in esp_http_server â€” off by default, M3 needs it.
 CONFIG_HTTPD_WS_SUPPORT=y
 
+# ---------------------------------------------------------------------------
+# TCP throughput for the album-art transfer.
+#
+# The art is one 200 KB binary WebSocket frame per track change, and it was
+# slow: the stock LWIP receive window is 5760 B, i.e. FOUR segments at the
+# 1440 B MSS. The sender fills that window, then blocks until an ACK comes
+# back, so the transfer runs at one window per round trip rather than at link
+# speed - and on WiFi the RTT dominates. That is a "waiting for ACKs" stall,
+# not a bandwidth limit.
+#
+# Raising the window to 32 KB lets ~22 segments be in flight, which is enough
+# to keep the pipe full across a typical WiFi RTT. The send buffer is raised to
+# match because the same socket carries the small JSON heartbeats.
+#
+# This is ALSO the disconnect fix. A transfer that stalls for long enough trips
+# the HTTP server's socket timeouts, the server closes the connection, and the
+# helper reconnects - which is the intermittent dropping being seen. Removing
+# the stall removes the timeout.
+#
+# Cost is internal RAM, which is the scarce resource here (see
+# INTERNAL_RESERVE in Vinyl_Record.cpp - WiFi allocates from the same pool at
+# runtime and starving it causes association failures). 32 KB windows on the
+# handful of sockets this device has is affordable; do NOT raise these much
+# further without re-soaking for reconnects.
+CONFIG_LWIP_TCP_WND_DEFAULT=32768
+CONFIG_LWIP_TCP_SND_BUF_DEFAULT=32768
+
+# More room for received segments to queue before LWIP drops them. At the
+# default 6 a burst arriving while the render task holds the CPU is discarded
+# and has to be retransmitted, which is the same stall by another route.
+CONFIG_LWIP_TCP_RECVMBOX_SIZE=32
+
+# Let the WiFi driver keep more frames buffered. The render task runs at
+# priority 5 pinned to core 1 and can hold the CPU for ~35 ms at a time; with
+# only 32 dynamic RX buffers a bulk transfer arriving during that window
+# overflows and triggers retransmission.
+CONFIG_ESP_WIFI_DYNAMIC_RX_BUFFER_NUM=48
+
+# Generous socket timeouts on the HTTP server.
+#
+# The defaults are short, and a large frame that pauses mid-transfer - because
+# the render task is holding core 1, or WiFi retransmitted - reads as a dead
+# peer and gets closed. The helper then reconnects and resends the whole cover,
+# which is both the visible "slow art" and the observed disconnects.
+CONFIG_HTTPD_ERR_RESP_NO_DELAY=y
+
 # Allow the legacy I2C driver to coexist with the new one.
 #
 # Without this the board boot-loops before app_main: IDF installs a global

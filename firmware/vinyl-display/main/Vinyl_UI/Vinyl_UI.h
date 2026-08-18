@@ -44,7 +44,17 @@
  * per revolution: clearly turning but calm, which is what a desk ornament in
  * peripheral vision wants. A real LP is 33 1/3 RPM, which at this diameter
  * reads as frantic — this is deliberately not literal. */
-#define VINYL_SPIN_DEG_PER_S    14
+/* 9 deg/s, slowed from 14 (~40 s per revolution).
+ *
+ * Partly aesthetic and partly a shimmer fix. Temporal aliasing scales with how
+ * far the artwork moves between frames: nearest-neighbour re-snaps each output
+ * pixel to a different source texel, and the more the disc turns per frame, the
+ * more pixels flip at once. Slowing the spin cuts the per-frame displacement
+ * proportionally, so fine detail in the artwork sparkles noticeably less.
+ *
+ * It costs nothing - no extra work per frame, unlike every other lever on
+ * aliasing, which trades away sharpness or frame rate. */
+#define VINYL_SPIN_DEG_PER_S    9
 
 /* The pre-rotated frame cache (VINYL_SPIN_FRAMES / VINYL_CACHE_*) is gone.
  * It worked — smooth, but quantised to whatever fit in RAM, and 1-degree
