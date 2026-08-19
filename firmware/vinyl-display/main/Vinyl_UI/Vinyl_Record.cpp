@@ -578,6 +578,44 @@ inline uint16_t blend565(uint16_t dst, uint16_t src, uint32_t a)
     return (uint16_t)((r << 11) | (g << 5) | b);
 }
 
+/* Blend with the final quantisation DITHERED. `th` is an 8x8 Bayer threshold,
+ * 0..63.
+ *
+ * This exists because the metadata fade was visibly blocky and the cause is
+ * the colour depth, not the easing. blend565 above drops straight to RGB565's
+ * 5/6-bit channels, so sweeping a white glyph over the dark scrim across a
+ * whole fade produces only about THIRTY distinct red values - and each step
+ * lands at once across every pixel of a large text block, which is exactly
+ * what reads as banding or "blockiness".
+ *
+ * The fix is the one this file already uses for the vignette and the scrim:
+ * carry the blend at full precision and let the Bayer threshold decide which
+ * side of the LSB each pixel falls on. Neighbouring pixels then straddle two
+ * adjacent levels and the 8x8 pattern averages to the value in between, so the
+ * fade reads as continuous at the same bit depth.
+ *
+ * The threshold is scaled per channel because they are not the same width:
+ * red and blue have 5 bits and green has 6, so green's LSB is half the size
+ * and needs half the offset. Getting that wrong tints the dither.
+ *
+ * No early-out at a >= 256: a fully opaque pixel still wants dithering,
+ * because `src` itself is not necessarily representable. */
+inline uint16_t blend565_dith(uint16_t dst, uint16_t src, uint32_t a, uint32_t th)
+{
+    if (a == 0) return dst;
+    if (a > 256) a = 256;
+    const uint32_t ia = 256 - a;
+
+    uint32_t r = ((((src >> 11) & 0x1F) * a) + (((dst >> 11) & 0x1F) * ia) + th * 4) >> 8;
+    uint32_t g = ((((src >>  5) & 0x3F) * a) + (((dst >>  5) & 0x3F) * ia) + th * 2) >> 8;
+    uint32_t b = ((( src        & 0x1F) * a) + (( dst        & 0x1F) * ia) + th * 4) >> 8;
+    if (r > 31) r = 31;
+    if (g > 63) g = 63;
+    if (b > 31) b = 31;
+
+    return (uint16_t)((r << 11) | (g << 5) | b);
+}
+
 /* Text colours, from the approved mockup: #f0ece4 title, #b8b2a8 artist. */
 constexpr uint16_t TEXT_COL_TITLE  = ((0xF0 >> 3) << 11) | ((0xEC >> 2) << 5) | (0xE4 >> 3);
 constexpr uint16_t TEXT_COL_ARTIST = ((0xB8 >> 3) << 11) | ((0xB2 >> 2) << 5) | (0xA8 >> 3);
@@ -2721,14 +2759,28 @@ extern "C" void Vinyl_Record_Draw(float angle_deg)
                                        ? TEXT_COL_ARTIST : TEXT_COL_TITLE;
                     const uint8_t *mrow = tm->alpha + (size_t)my * VINYL_TEXT_W;
                     uint16_t *dst = band + (size_t)(y - by) * VINYL_RECORD_D;
+                    /* Same Bayer row the scrim uses, so the two layers dither
+                     * in phase and the text does not shimmer against its own
+                     * shadow. Indexed by PANEL row: the pattern belongs to the
+                     * screen, not to the glyph, or it would crawl as the block
+                     * rises. */
+                    const uint8_t *tb = bayer8[y & 7];
 
                     for (int x = x0; x <= x1; x++) {
                         const uint32_t a = mrow[x];
                         if (a == 0) continue;
                         /* Glyph coverage times the block's opacity: one
                          * multiply, and it is what makes the text fade in step
-                         * with the scrim rather than merely at the same time. */
-                        dst[x] = blend565(dst[x], col, (a * (uint32_t)opa) >> 8);
+                         * with the scrim rather than merely at the same time.
+                         *
+                         * DITHERED, which is the fix for the fade looking
+                         * blocky. At RGB565 the undithered blend gives only
+                         * ~30 distinct levels across the whole fade, and each
+                         * step lands simultaneously across the entire text
+                         * block. See blend565_dith. */
+                        dst[x] = blend565_dith(dst[x], col,
+                                               (a * (uint32_t)opa) >> 8,
+                                               tb[x & 7]);
                     }
                 }
             }
@@ -2817,6 +2869,24 @@ extern "C" void Vinyl_Record_Draw(float angle_deg)
          * across the whole disc would block LVGL's flush for ~20 ms and make
          * the metadata fades stutter. Thirty short holds cost less than one
          * long one costs the UI. */
+        /* FULL WIDTH, deliberately - do not "optimise" this to the disc span.
+         *
+         * It looks like free money: the band is 480 wide, the disc is a circle
+         * inside it, and ~19% of what is pushed is corner black that cannot
+         * have changed. Every other loop in this file already works in
+         * [row_x0, row_x1] for exactly that reason.
+         *
+         * But esp_lcd_panel_draw_bitmap assumes the SOURCE IS PACKED to the
+         * transfer width, not to our band stride - see rgb_panel_draw_bitmap,
+         * which computes `copy_bytes_per_line = (x_end - x_start) * bpp` and
+         * walks the source with it. Handing it a sub-rectangle of a 480-wide
+         * buffer makes every row read from the wrong offset and shears the
+         * image diagonally.
+         *
+         * Narrowing this would mean compacting each band into a packed
+         * temporary first, which is a memcpy of the same pixels it is trying
+         * to avoid sending. Not worth it; the DMA is not the bottleneck
+         * anyway (push ~8.8 ms against rotate's 16-30 ms). */
         if (Vinyl_Panel_Lock(pdMS_TO_TICKS(100))) {
             esp_lcd_panel_draw_bitmap(panel_handle,
                                       off, off + first,
