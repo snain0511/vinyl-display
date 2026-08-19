@@ -147,7 +147,15 @@ static void wifi_event_cb(void *arg, esp_event_base_t base,
     if (base == WIFI_EVENT && id == WIFI_EVENT_STA_START) {
         esp_wifi_connect();
     } else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) {
-        ESP_LOGW(NET_TAG, "WiFi lost, reconnecting");
+        /* Report the reason code. On a mesh the interesting failures are
+         * NO_AP_FOUND (203) - every node was below the RSSI threshold - and
+         * ASSOC_LEAVE / BEACON_TIMEOUT, which mean the node dropped us rather
+         * than the credentials being wrong. Without the code these are
+         * indistinguishable from a bad password in the log. */
+        const wifi_event_sta_disconnected_t *d =
+            (const wifi_event_sta_disconnected_t *)data;
+        ESP_LOGW(NET_TAG, "WiFi lost (reason %d), reconnecting",
+                 d ? d->reason : -1);
         esp_wifi_connect();
     } else if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
         const ip_event_got_ip_t *e = (const ip_event_got_ip_t *)data;
@@ -155,7 +163,24 @@ static void wifi_event_cb(void *arg, esp_event_base_t base,
         snprintf(ip_str, sizeof(ip_str), IPSTR, IP2STR(&e->ip_info.ip));
         ip_changed = true;
         xSemaphoreGive(bridge_lock);
-        ESP_LOGI(NET_TAG, "got IP %s — WS server at ws://%s/ws", ip_str, ip_str);
+        /* Log which node we landed on and how strong it is.
+         *
+         * The BSSID matters on a mesh: the display and the PC being on
+         * different nodes is a connectivity failure all by itself, and it is
+         * invisible unless both ends are identified. RSSI is the number that
+         * predicts whether a 40 KB cover will actually transfer. */
+        wifi_ap_record_t ap;
+        if (esp_wifi_sta_get_ap_info(&ap) == ESP_OK) {
+            ESP_LOGI(NET_TAG,
+                     "got IP %s — WS at ws://%s/ws  [AP %02x:%02x:%02x:%02x:%02x:%02x"
+                     " ch %d, rssi %d dBm]",
+                     ip_str, ip_str,
+                     ap.bssid[0], ap.bssid[1], ap.bssid[2],
+                     ap.bssid[3], ap.bssid[4], ap.bssid[5],
+                     ap.primary, ap.rssi);
+        } else {
+            ESP_LOGI(NET_TAG, "got IP %s — WS server at ws://%s/ws", ip_str, ip_str);
+        }
     }
 }
 
@@ -555,6 +580,52 @@ void Vinyl_Net_Init(void)
             sizeof(sta.sta.ssid) - 1);
     strncpy((char *)sta.sta.password, CONFIG_VINYL_WIFI_PASSWORD,
             sizeof(sta.sta.password) - 1);
+
+    /* Pick the STRONGEST access point, not the first one that answers.
+     *
+     * This network is a mesh: several nodes share one SSID on different
+     * channels, and the default scan method (WIFI_FAST_SCAN) associates to the
+     * first beacon it hears, whichever that happens to be. On this desk that
+     * was repeatedly a distant node at -80 to -88 dBm while a much closer one
+     * was available.
+     *
+     * That is not merely slow - it broke connectivity outright. The PC sits on
+     * one node and the display ended up on another, and the mesh did not
+     * bridge between them: pings to the display came back "destination host
+     * unreachable" from the PC's own address and its ARP table had no entry at
+     * all, so the WebSocket could never be established even though both ends
+     * were happily associated and the display held a valid static IP.
+     *
+     * WIFI_ALL_CHANNEL_SCAN sweeps every channel and sorts by signal, so the
+     * display lands on the node it can actually hear well. Costs a few hundred
+     * milliseconds at boot - the scan has to visit every channel rather than
+     * stopping at the first hit - which is a fair price for a link that works.
+     *
+     * SORT_BY_SIGNAL rather than by security: every node here advertises the
+     * same SSID and the same WPA2-PSK, so signal is the only axis that
+     * distinguishes them. */
+    sta.sta.scan_method = WIFI_ALL_CHANNEL_SCAN;
+    sta.sta.sort_method = WIFI_CONNECT_AP_BY_SIGNAL;
+
+    /* NO RSSI THRESHOLD.
+     *
+     * One was tried at -75 dBm, on the reasoning that association succeeds
+     * well below the point where TCP is reliable and a weak node should be
+     * rejected during the scan rather than after. On this network that is
+     * wrong, and the hardware said so immediately: every node was below the
+     * threshold, so the driver refused them all and the log filled with
+     * "WiFi lost (reason 212)" - ROAMING - on a ~2.4 s cycle, with no
+     * association at any point.
+     *
+     * The board simply cannot hear a strong AP from this desk. Given that, a
+     * weak link is strictly better than none, and sorting by signal (above)
+     * already extracts the best available node without also being able to
+     * veto it. Leave the threshold at its default of 0, meaning "no minimum".
+     *
+     * If the display is ever somewhere with real coverage, a threshold is
+     * still the right idea - but it must be set below the weakest node the
+     * device is ever expected to use, and here that is about -90. */
+    sta.sta.threshold.authmode = WIFI_AUTH_WPA2_PSK;
     ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
     ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &sta));
     ESP_ERROR_CHECK(esp_wifi_start());
