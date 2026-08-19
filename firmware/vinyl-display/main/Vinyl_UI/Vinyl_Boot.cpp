@@ -114,9 +114,10 @@ static int16_t  ground_x1[VINYL_DISPLAY_D];
 static int32_t  frame_iris_r = -1;
 
 static int32_t  frame_layer;             /* 0..256 global fade */
-static int32_t  frame_zoom;              /* 8.8 record scale */
-static uint32_t note_scat[VINYL_LOTTIE_NOTE_N];   /* (y<<20)|(x<<8)|alpha */
-static uint16_t note_rows[VINYL_DISPLAY_D + 1];   /* row -> first index */
+/* Which baked rotation step the arcs show this frame. The masks are already
+ * at panel resolution and already rotated, so this is the only per-frame state
+ * the spin needs - there is no scratch buffer and no trig any more. */
+static int      frame_spin;
 static bool     frame_ready;
 
 /* No per-row geometry tables here.
@@ -324,9 +325,40 @@ void Vinyl_Boot_Tick(void)
          * its placeholder disc, which is the correct end state for a track
          * with no cover.
          *
-         * The other direction - a helper that never connects at all - has no
-         * timeout on purpose. There is nothing to show, so the connecting
-         * animation IS the right screen, indefinitely. */
+         * THE NO-HELPER CASE TIMES OUT TOO, and the reasoning that used to be
+         * here was wrong. It said that with nothing to show, the connecting
+         * animation IS the right screen indefinitely. In practice that means a
+         * display left on with the PC asleep sits in a loading spinner forever
+         * - observed running seven minutes straight - while costing ~5 ms of
+         * every frame to keep drawing. A device that cannot reach its source
+         * should look idle, not perpetually busy.
+         *
+         * The distinction that matters: a connecting animation is right while
+         * there is REASON TO EXPECT data shortly. It stops being right once
+         * that expectation has clearly failed, and VINYL_BOOT_NOHELPER_MS is
+         * well past any legitimate connect - the helper dials in within 50 ms
+         * of the socket coming up.
+         *
+         * Handing off leaves the plain disc with no artwork, which is an
+         * honest depiction of "nothing playing"; Vinyl_Net has already put the
+         * address on screen for exactly this case.
+         *
+         * NOTE the animation does not come back. Once LIVE there is no path to
+         * any earlier state - that is deliberate elsewhere in this machine and
+         * it applies here too. A helper connecting later is handled by the
+         * normal running UI: metadata and artwork simply start arriving and
+         * the record crossfades to them, which is the right behaviour. The
+         * intro is a startup flourish, not a connection indicator, and
+         * replaying it whenever the PC wakes would be worse than not. */
+        if (!helper_connected &&
+            (now - state_since_us) > (int64_t)VINYL_BOOT_NOHELPER_MS * 1000) {
+            state = VINYL_BOOT_HANDOFF;
+            state_since_us = now;
+            ESP_LOGW(BOOT_TAG, "no helper after %d ms -> idle record",
+                     VINYL_BOOT_NOHELPER_MS);
+            break;
+        }
+
         if (helper_connected &&
             (now - state_since_us) > (int64_t)VINYL_BOOT_ARTWAIT_MS * 1000) {
             state = VINYL_BOOT_HANDOFF;
@@ -397,60 +429,25 @@ void Vinyl_Boot_Tick(void)
         frame_iris_r = -1;
     }
 
-    /* Breathing scale for the record, 8.8, centred on 2.0x. A completely
-     * static image during a wait reads as a hung device. */
-    const int32_t breath = sin4096((int32_t)((now / 1000 * 4096) / 2600) & 4095);
-    frame_zoom = 512 + ((breath * 16) >> 8);          /* ~1.94..2.06x */
-
-    /* Rotate the note once and bucket it by destination row. */
-    const int64_t period_us = 1000000;               /* one turn per second */
-    const int32_t ang = (int32_t)(((now % period_us) * 4096) / period_us);
-    const int32_t sn = sin4096(ang);
-    const int32_t cs = sin4096((ang + 1024) & 4095);
-    const int c = VINYL_DISPLAY_D / 2;
-
-    /* Counting sort straight from the source list into note_scat.
+    /* Pick the baked rotation frame.
      *
-     * Two passes over the 1,468 points and no scratch copies. An earlier
-     * version staged the rotated points in tmp[]/tmp_y[] and then permuted
-     * them with a cursor[] array - three extra static buffers totalling ~15 KB
-     * of INTERNAL SRAM, which is the scarcest resource on this board. It
-     * showed up immediately: free internal RAM fell from 221 KB to 204 KB and
-     * pushed the art source out of internal SRAM into PSRAM.
+     * No rotation, no scatter, no trig. The arcs are pre-rendered one mask per
+     * 10-degree step (see tools/svg_to_c.py), so all this has to do is choose
+     * which one this frame shows.
      *
-     * Recomputing the rotation in the second pass costs two multiplies per
-     * point and buys all of that back. */
-    static uint16_t count[VINYL_DISPLAY_D];
-    memset(count, 0, sizeof(count));
-
-    for (uint32_t i = 0; i < vinyl_lottie_note_len; i++) {
-        const uint32_t e = vinyl_lottie_note[i];
-        const int32_t mx = (int32_t)((e >> 8) & 0xFFF) - VINYL_LOTTIE_D / 2;
-        const int32_t my = (int32_t)PT_Y(e)            - VINYL_LOTTIE_D / 2;
-        const int y = c + (int)(((mx * sn + my * cs) >> 8) * 2);
-        const int x = c + (int)(((mx * cs - my * sn) >> 8) * 2);
-        if (y < 0 || y >= VINYL_DISPLAY_D || x < 0 || x >= VINYL_RECORD_D) continue;
-        count[y]++;
-    }
-
-    uint32_t acc = 0;
-    for (int y = 0; y < VINYL_DISPLAY_D; y++) {
-        note_rows[y] = (uint16_t)acc;
-        acc += count[y];
-        count[y] = note_rows[y];        /* reuse as the write cursor */
-    }
-    note_rows[VINYL_DISPLAY_D] = (uint16_t)acc;
-
-    for (uint32_t i = 0; i < vinyl_lottie_note_len; i++) {
-        const uint32_t e = vinyl_lottie_note[i];
-        const int32_t mx = (int32_t)((e >> 8) & 0xFFF) - VINYL_LOTTIE_D / 2;
-        const int32_t my = (int32_t)PT_Y(e)            - VINYL_LOTTIE_D / 2;
-        const int y = c + (int)(((mx * sn + my * cs) >> 8) * 2);
-        const int x = c + (int)(((mx * cs - my * sn) >> 8) * 2);
-        if (y < 0 || y >= VINYL_DISPLAY_D || x < 0 || x >= VINYL_RECORD_D) continue;
-        note_scat[count[y]++] = ((uint32_t)y << 20) | (e & (1u << 31))
-                              | ((uint32_t)x << 8) | (e & 0xFF);
-    }
+     * That replaced ~60 lines that rotated 1,468 points with an integer sin/cos
+     * table, counting-sorted them by destination row into a 6 KB internal-SRAM
+     * scratch buffer, and did it again every frame. It was also the source of
+     * the jagged edges: a point-sampled rotation has no antialiasing at all,
+     * and no amount of care downstream can add it back. Baking the steps
+     * offline at 4x supersample is the whole fix.
+     *
+     * One turn per second, matching the SVG's own 0.8 s loop closely enough
+     * that nobody will time it. */
+    const int64_t period_us = 1000000;
+    frame_spin = (int)(((now % period_us) * VINYL_LOTTIE_SPIN_STEPS) / period_us);
+    if (frame_spin < 0) frame_spin = 0;
+    if (frame_spin >= VINYL_LOTTIE_SPIN_STEPS) frame_spin = VINYL_LOTTIE_SPIN_STEPS - 1;
 
     frame_ready = true;
 }
@@ -546,200 +543,86 @@ void Vinyl_Boot_DrawBand(uint16_t *band, int by, int rows)
         }
     }
 
-    /* ── The record: static artwork, scaled ────────────────────────────────
+    /* ── Both layers, blitted 1:1 ──────────────────────────────────────────
      *
-     * The mask's points are sorted by row, so the row index bounds the search
-     * instead of scanning all 1,897. Scaling moves points between rows, so the
-     * index cannot be addressed by destination row directly - it is inverted
-     * to find which SOURCE rows can reach this band, which at ~2x is a window
-     * of about rows/2 entries. */
-    {
-        const int32_t zoom = frame_zoom;
-        int sy0 = (int)((((int64_t)(by - c)) << 8) / zoom) + VINYL_LOTTIE_D / 2 - 1;
-        int sy1 = (int)((((int64_t)(by + rows - c)) << 8) / zoom) + VINYL_LOTTIE_D / 2 + 1;
-        if (sy0 < 0) sy0 = 0;
-        if (sy1 > VINYL_LOTTIE_D) sy1 = VINYL_LOTTIE_D;
-
-        if (sy0 < sy1) {
-            const uint32_t i1 = vinyl_lottie_record_rows[sy1];
-            for (uint32_t i = vinyl_lottie_record_rows[sy0]; i < i1; i++) {
-                const uint32_t e = vinyl_lottie_record[i];
-
-                /* ── Span record ───────────────────────────────────────────
-                 *
-                 * alpha == 0 marks a run of fully-opaque ink, with the run's
-                 * last source column in the FOLLOWING word. This artwork is a
-                 * filled disc, so 96% of its ink is a solid interior run - as
-                 * individual points that was ~13,000 blend calls per frame and
-                 * measured 15.4 ms, half the frame budget, for what is
-                 * ultimately a fill.
-                 *
-                 * The rim stays as points: its coverage genuinely varies per
-                 * pixel and that is what keeps the disc edge smooth. */
-                if ((e & 0xFF) == 0) {
-                    const int32_t mx0 = (int32_t)((e >> 8) & 0xFFF);
-                    const int32_t my  = (int32_t)PT_Y(e);
-                    const int32_t mx1 = (i + 1 < i1)
-                                      ? (int32_t)(vinyl_lottie_record[i + 1] & 0xFFF)
-                                      : mx0;
-                    i++;                       /* consume the end word */
-
-                    /* A source row covers `zoom/256` DESTINATION rows.
-                     *
-                     * Writing only the row `my` maps to leaves the rows
-                     * between it and the next source row untouched, and at the
-                     * 2x zoom this animation uses that is every other line -
-                     * the disc rendered as horizontal stripes with the white
-                     * ground showing through, which on the panel read as a
-                     * green field with an odd diagonal. The point path does not
-                     * have this problem only because its gaps are one pixel in
-                     * both axes and the eye fuses them; a solid fill makes it
-                     * obvious.
-                     *
-                     * So the span is filled from this source row's top edge to
-                     * the next one's, which tiles the disc with no seams at any
-                     * zoom. Both edges are derived the same way - map (my) and
-                     * map (my+1) - so adjacent spans meet exactly. */
-                    const int y0 = c + (int)(((my - VINYL_LOTTIE_D / 2) * zoom) >> 8);
-                    const int y1 = c + (int)((((my + 1) - VINYL_LOTTIE_D / 2) * zoom) >> 8) - 1;
-
-                    int xa = c + (int)(((mx0 - VINYL_LOTTIE_D / 2) * zoom) >> 8);
-                    /* +1 so the run covers the whole magnified last texel;
-                     * without it a 1 px seam appears between adjacent spans at
-                     * 2x zoom, which reads as a faint radial crack. */
-                    int xb = c + (int)((((mx1 + 1) - VINYL_LOTTIE_D / 2) * zoom) >> 8) - 1;
-                    if (xa < 0) xa = 0;
-                    if (xb > VINYL_RECORD_D - 1) xb = VINYL_RECORD_D - 1;
-                    if (xb < xa) continue;
-
-                    const uint32_t a = (uint32_t)layer;
-                    const uint16_t ink = pack565(BOOT_FG_R, BOOT_FG_G, BOOT_FG_B);
-
-                    for (int yy = y0; yy <= y1; yy++) {
-                        const int r = yy - by;
-                        if (r < 0 || r >= rows) continue;
-                        uint16_t *rp = band + (size_t)r * VINYL_RECORD_D;
-
-                        /* Fully opaque and no iris: a straight fill. */
-                        if (a >= 256 && !iris_on) {
-                            for (int x = xa; x <= xb; x++) rp[x] = ink;
-                            continue;
-                        }
-                        for (int x = xa; x <= xb; x++) {
-                            uint32_t aa = a;
-                            if (iris_on) {
-                                const int32_t ddx = x - c, ddy = yy - c;
-                                const int32_t k = IRIS_KEEP(ddx * ddx + ddy * ddy);
-                                if (k <= 0) continue;
-                                aa = (aa * (uint32_t)k) >> 8;
-                            }
-                            if (aa == 0) continue;
-                            rp[x] = blend_ink(rp[x], aa);
-                        }
-                    }
-                    continue;
-                }
-
-                const int32_t  mx = (int32_t)((e >> 8) & 0xFFF);
-                const int32_t  my = (int32_t)PT_Y(e);
-
-                /* One source TEXEL, not one destination pixel.
-                 *
-                 * Same reasoning as the span above: at 2x zoom a source pixel
-                 * covers a 2x2 destination block, and writing only its top-left
-                 * corner leaves a lattice of untouched pixels. On the ring and
-                 * the rim that shows as a dotted, moth-eaten edge.
-                 *
-                 * Mapping both (mx, my) and (mx+1, my+1) and filling between
-                 * them tiles exactly, with no overlap and no gap, at any zoom -
-                 * including the breathing scale, which is not an integer. */
-                const int x0 = c + (int)(((mx - VINYL_LOTTIE_D / 2) * zoom) >> 8);
-                const int x1 = c + (int)((((mx + 1) - VINYL_LOTTIE_D / 2) * zoom) >> 8) - 1;
-                const int y0 = c + (int)(((my - VINYL_LOTTIE_D / 2) * zoom) >> 8);
-                const int y1 = c + (int)((((my + 1) - VINYL_LOTTIE_D / 2) * zoom) >> 8) - 1;
-
-                const uint32_t base = ((e & 0xFF) * (uint32_t)layer) >> 8;
-                if (base == 0) continue;
-                const bool is_ink = PT_IS_INK(e);
-
-                for (int yy = y0; yy <= y1; yy++) {
-                    const int r = yy - by;
-                    if (r < 0 || r >= rows) continue;
-                    uint16_t *rp = band + (size_t)r * VINYL_RECORD_D;
-                    for (int xx = (x0 < 0 ? 0 : x0);
-                         xx <= x1 && xx < VINYL_RECORD_D; xx++) {
-                        uint32_t a = base;
-                        /* Cut away by the handoff iris, exactly like the
-                         * ground. */
-                        if (iris_on) {
-                            const int32_t ddx = xx - c, ddy = yy - c;
-                            const int32_t k = IRIS_KEEP(ddx * ddx + ddy * ddy);
-                            if (k <= 0) continue;
-                            a = (a * (uint32_t)k) >> 8;
-                            if (a == 0) continue;
-                        }
-                        rp[xx] = is_ink ? blend_ink(rp[xx], a)
-                                        : blend_paper(rp[xx], a);
-                    }
-                }
-            }
+     * The masks are rendered at panel resolution and the arcs are already
+     * rotated, so there is no scaling, no trig and no coordinate mapping left
+     * here - a point at (x, y) in the mask is the pixel at (x, y) on the panel.
+     * That is the point of preloading: every edge carries the coverage the
+     * offline rasteriser computed at 4x supersample, instead of whatever a
+     * point-sampled magnify-and-rotate happened to leave behind.
+     *
+     * Each layer is one bounded walk of the rows this band covers, using the
+     * per-row index the exporter emits. */
+    for (int layer_i = 0; layer_i < 2; layer_i++) {
+        const uint32_t *pts;
+        const uint16_t *idx;
+        if (layer_i == 0) {
+            pts = vinyl_lottie_record;
+            idx = vinyl_lottie_record_rows;
+        } else {
+            pts = vinyl_lottie_spin[frame_spin];
+            idx = vinyl_lottie_spin_rows[frame_spin];
         }
-    }
 
-    /* ── The note: already rotated and bucketed by row ─────────────────────
-     *
-     * Coordinates in note_scat are final panel coordinates, so this is a
-     * direct slice: the points on rows [by, by+rows) and nothing else. */
-    {
         int y0 = by, y1 = by + rows;
         if (y0 < 0) y0 = 0;
-        if (y1 > VINYL_DISPLAY_D) y1 = VINYL_DISPLAY_D;
-        if (y0 >= y1) return;
+        if (y1 > VINYL_LOTTIE_D) y1 = VINYL_LOTTIE_D;
+        if (y0 >= y1) continue;
 
-        const uint32_t i1 = note_rows[y1];
-        for (uint32_t i = note_rows[y0]; i < i1; i++) {
-            const uint32_t e = note_scat[i];
+        const uint32_t i1 = idx[y1];
+        for (uint32_t i = idx[y0]; i < i1; i++) {
+            const uint32_t e = pts[i];
             const int y = (int)PT_Y(e);
-            const int x = (int)((e >> 8) & 0xFFF);
+            const int r = y - by;
+            if (r < 0 || r >= rows) continue;
+            uint16_t *rp = band + (size_t)r * VINYL_RECORD_D;
 
-            const uint32_t base = ((e & 0xFF) * (uint32_t)layer) >> 8;
-            if (base == 0) continue;
-            const bool is_ink = PT_IS_INK(e);
+            /* Span record: a run of fully-opaque ink. alpha == 0 marks it and
+             * the next word carries the run's last column. The disc is a
+             * filled shape, so without this it would be ~17,000 individual
+             * blends per frame for what is a fill. */
+            if ((e & 0xFF) == 0) {
+                int xa = (int)((e >> 8) & 0xFFF);
+                int xb = (i + 1 < i1) ? (int)(pts[i + 1] & 0xFFF) : xa;
+                i++;                       /* consume the end word */
+                if (xa < 0) xa = 0;
+                if (xb > VINYL_RECORD_D - 1) xb = VINYL_RECORD_D - 1;
+                if (xb < xa) continue;
 
-            /* 2x2 block per point, because the scatter magnifies by 2.
-             *
-             * The rotated coordinates are multiplied by 2 in Vinyl_Boot_Tick,
-             * so consecutive source pixels land two apart and a single-pixel
-             * write leaves every other row and column of the arcs blank. The
-             * arcs are thin strokes, so that is not a subtle artifact - it
-             * halves them into a dotted line.
-             *
-             * Filled here rather than by scattering four points because
-             * note_scat is sized to the source list and lives in internal
-             * SRAM; four times the entries would cost 8 KB of the scarcest
-             * memory on the board for information that is trivially derived. */
-            for (int dy = 0; dy < 2; dy++) {
-                const int yy = y + dy;
-                const int r = yy - by;
-                if (r < 0 || r >= rows || yy >= VINYL_DISPLAY_D) continue;
-                uint16_t *rp = band + (size_t)r * VINYL_RECORD_D;
-                for (int dx = 0; dx < 2; dx++) {
-                    const int xx = x + dx;
-                    if (xx < 0 || xx >= VINYL_RECORD_D) continue;
-                    uint32_t a = base;
+                if (layer <= 0) continue;
+                if (layer >= 256 && !iris_on) {
+                    const uint16_t ink = pack565(BOOT_FG_R, BOOT_FG_G, BOOT_FG_B);
+                    for (int x = xa; x <= xb; x++) rp[x] = ink;
+                    continue;
+                }
+                for (int x = xa; x <= xb; x++) {
+                    uint32_t a = (uint32_t)layer;
                     if (iris_on) {
-                        const int32_t ddx = xx - c, ddy = yy - c;
+                        const int32_t ddx = x - c, ddy = y - c;
                         const int32_t k = IRIS_KEEP(ddx * ddx + ddy * ddy);
                         if (k <= 0) continue;
                         a = (a * (uint32_t)k) >> 8;
-                        if (a == 0) continue;
                     }
-                    /* The arcs are white in the source, and they read against
-                     * the black disc body they orbit, not against the ground. */
-                    rp[xx] = is_ink ? blend_ink(rp[xx], a)
-                                    : blend_paper(rp[xx], a);
+                    if (a == 0) continue;
+                    rp[x] = blend_ink(rp[x], a);
                 }
+                continue;
             }
+
+            const int x = (int)((e >> 8) & 0xFFF);
+            if (x < 0 || x >= VINYL_RECORD_D) continue;
+
+            uint32_t a = ((e & 0xFF) * (uint32_t)layer) >> 8;
+            if (a == 0) continue;
+            if (iris_on) {
+                const int32_t ddx = x - c, ddy = y - c;
+                const int32_t k = IRIS_KEEP(ddx * ddx + ddy * ddy);
+                if (k <= 0) continue;
+                a = (a * (uint32_t)k) >> 8;
+                if (a == 0) continue;
+            }
+            rp[x] = PT_IS_INK(e) ? blend_ink(rp[x], a) : blend_paper(rp[x], a);
         }
     }
 }

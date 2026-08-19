@@ -69,6 +69,19 @@ typedef enum {
  * this is the one timeout in the state machine. */
 #define VINYL_BOOT_ARTWAIT_MS   4000
 
+/* How long to keep the connecting animation up when NO helper has appeared.
+ *
+ * The display used to wait forever, on the theory that with nothing to show
+ * the connecting screen is the right one. That is wrong past a point: a
+ * display left on with the PC asleep becomes a permanent loading spinner, and
+ * it burns ~5 ms of every frame drawing it.
+ *
+ * 20 s is far longer than any real connect - the helper dials in within 50 ms
+ * of the socket coming up - so reaching this genuinely means nothing is
+ * there. A helper that connects afterwards is handled by the running UI -
+ * metadata and artwork just start arriving - so nothing is lost by leaving. */
+#define VINYL_BOOT_NOHELPER_MS  20000
+
 /* Call once at init, before the render task starts. */
 void Vinyl_Boot_Init(void);
 

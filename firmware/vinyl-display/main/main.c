@@ -20,6 +20,7 @@
 #include "Vinyl_Panel.h"
 #include "esp_log.h"
 #include "esp_timer.h"
+#include "driver/temperature_sensor.h"
 
 static const char *MAIN_TAG = "Vinyl";
 
@@ -39,6 +40,10 @@ uint32_t vinyl_iter_max, vinyl_iter_draw, vinyl_iter_slept;
  * healthy paced loop has them within a millisecond or two of each other. */
 uint32_t vinyl_period_min, vinyl_period_max;
 static uint32_t draw_us_prev, slept_us_prev;
+
+/* On-die temperature sensor. NULL if it could not be installed, in which case
+ * the reading is simply omitted rather than the report being lost. */
+static temperature_sensor_handle_t temp_handle;
 
 void Driver_Loop(void *parameter)
 {
@@ -276,18 +281,34 @@ static void Vinyl_StatsReport(lv_timer_t *t)
          * RUNNING, i.e. pre-empted by something on its own core. If that
          * number is large the problem is scheduling and no amount of
          * optimising the renderer will touch it. */
-        const uint32_t resid = (vinyl_iter_max > vinyl_iter_draw + vinyl_iter_slept)
+        /* Die temperature.
+     *
+     * Added because the board was reported as running hot to the touch, and
+     * "hot" is not a number. The S3's internal sensor reads the die, not the
+     * case, so it runs above whatever a finger feels - but it is the figure
+     * that matters for throttling and for lifetime, and it is the only one
+     * available without instrumenting the hardware.
+     *
+     * Reference points for this chip: ~50-60 C is unremarkable for a board
+     * driving an RGB panel continuously at 240 MHz with the radio awake;
+     * sustained operation above ~80 C is worth acting on. */
+    float die_c = 0.0f;
+    if (temp_handle != NULL) {
+        temperature_sensor_get_celsius(temp_handle, &die_c);
+    }
+
+    const uint32_t resid = (vinyl_iter_max > vinyl_iter_draw + vinyl_iter_slept)
                              ? vinyl_iter_max - vinyl_iter_draw - vinyl_iter_slept
                              : 0;
         ESP_LOGI(MAIN_TAG,
                  "period %u-%u (spread %u)  iter %u = draw %u + slept %u + STALL %u"
-                 "  heap: int %u / psram %u",
+                 "  heap: int %u / psram %u  die %.1f C",
                  (unsigned)vinyl_period_min, (unsigned)vinyl_period_max,
                  (unsigned)(vinyl_period_max - vinyl_period_min),
                  (unsigned)vinyl_iter_max, (unsigned)vinyl_iter_draw,
                  (unsigned)vinyl_iter_slept, (unsigned)resid,
                  (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
-                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
+                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM), die_c);
     }
 
     if (vinyl_fps_x10 < 350 || vinyl_worst_us > 40000) {
@@ -628,6 +649,17 @@ void app_main(void)
      * for bring-up on a board with no PC, re-enable this line. */
     /* lv_timer_create(Vinyl_SelfTest, 250, NULL); */
     /* Core 0 telemetry printer - see Vinyl_StatsReport. */
+    /* Die temperature sensor. -10..80 C is the range that covers everything
+     * this board should ever see indoors; the driver picks the matching
+     * calibration point. Non-fatal if it fails - the telemetry just omits it. */
+    {
+        temperature_sensor_config_t tcfg = TEMPERATURE_SENSOR_CONFIG_DEFAULT(-10, 80);
+        if (temperature_sensor_install(&tcfg, &temp_handle) != ESP_OK ||
+            temperature_sensor_enable(temp_handle) != ESP_OK) {
+            ESP_LOGW(MAIN_TAG, "die temperature sensor unavailable");
+            temp_handle = NULL;
+        }
+    }
     lv_timer_create(Vinyl_StatsReport, 1000, NULL);
     /* Let LVGL set the pace. The stock loop slept a fixed 10 ms before every
      * handler call, which capped the whole UI at ~100 Hz before rendering time
