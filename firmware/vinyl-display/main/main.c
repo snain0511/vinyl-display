@@ -258,9 +258,36 @@ static void Vinyl_StatsReport(lv_timer_t *t)
     static uint32_t spread_seq;
     if (++spread_seq >= 6) {
         spread_seq = 0;
-        ESP_LOGI(MAIN_TAG, "period %u-%u us (spread %u)",
+        /* Heap on the same line as the period.
+         *
+         * Both buffers this renderer allocates lazily (pending_art,
+         * xfade_from) are cached rather than freed, so a track change should
+         * move these numbers exactly once and then never again. Printing them
+         * on a slow timer makes a leak show up as a trend across a soak
+         * instead of needing a deliberate hunt - and costs one line every
+         * ~6 s, on core 0, where logging is safe. */
+        /* The iteration probe, RE-ENABLED. See §11.4 in the handoff: this is
+         * the tool that tells a slow DRAW apart from a scheduling stall, and
+         * the two need completely different fixes.
+         *
+         * iter is the worst full loop iteration in the window; draw and slept
+         * are what those were on that same iteration. The residual -
+         * iter - draw - slept - is time the render task was READY BUT NOT
+         * RUNNING, i.e. pre-empted by something on its own core. If that
+         * number is large the problem is scheduling and no amount of
+         * optimising the renderer will touch it. */
+        const uint32_t resid = (vinyl_iter_max > vinyl_iter_draw + vinyl_iter_slept)
+                             ? vinyl_iter_max - vinyl_iter_draw - vinyl_iter_slept
+                             : 0;
+        ESP_LOGI(MAIN_TAG,
+                 "period %u-%u (spread %u)  iter %u = draw %u + slept %u + STALL %u"
+                 "  heap: int %u / psram %u",
                  (unsigned)vinyl_period_min, (unsigned)vinyl_period_max,
-                 (unsigned)(vinyl_period_max - vinyl_period_min));
+                 (unsigned)(vinyl_period_max - vinyl_period_min),
+                 (unsigned)vinyl_iter_max, (unsigned)vinyl_iter_draw,
+                 (unsigned)vinyl_iter_slept, (unsigned)resid,
+                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
     }
 
     if (vinyl_fps_x10 < 350 || vinyl_worst_us > 40000) {

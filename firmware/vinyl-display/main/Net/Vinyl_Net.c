@@ -697,6 +697,28 @@ void Vinyl_Net_Init(void)
      * default 4 KB stack is thin for that plus LWIP's own frames underneath. */
     hcfg.stack_size = 8192;
 
+    /* PIN THE SERVER TO CORE 0. This is the §11.4 spike.
+     *
+     * The default is tskNO_AFFINITY, so the httpd task is free to run on
+     * either core - and when it lands on core 1 it competes directly with the
+     * render task, which owns that core precisely so nothing interrupts it.
+     * Measured: `rotate` is a flat 16.1-16.4 ms with no client attached and
+     * swings 18-29 ms whenever a socket is open, and the elevation PERSISTS
+     * after the socket closes, which is what a task that has migrated and
+     * stayed there looks like.
+     *
+     * The obvious explanation was ruled out first. The theory was that real
+     * album art thrashes the PSRAM cache where the flat placeholder does not,
+     * since the rotation reads the source scatteredly - but pushing a
+     * deliberately flat, single-colour cover (a 2.9 KB JPEG, essentially zero
+     * entropy) reproduced the swing exactly. It is not the artwork.
+     *
+     * Core 0 is where everything else that tolerates being descheduled
+     * already lives: LVGL, WiFi, mDNS and the LVGL bridge timer. The render
+     * task keeps core 1 to itself, which is the invariant the whole
+     * architecture is built on and the one this setting was quietly breaking. */
+    hcfg.core_id = 0;
+
     ESP_ERROR_CHECK(httpd_start(&server, &hcfg));
 
     static const httpd_uri_t ws_uri = {

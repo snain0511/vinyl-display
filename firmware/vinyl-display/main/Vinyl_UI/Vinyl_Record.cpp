@@ -1548,6 +1548,11 @@ void draw_ring_debug(uint16_t *band, int by, int first, int last)
  * Pixels whose source coordinate falls outside the artwork are left as the
  * caller cleared them (black), so the disc edge stays clean without a per-pixel
  * branch on the common path. */
+/* Unused by design: this is the disabled half of the A/B at the pushRotateZoom
+ * call site, kept with its measurements because bilinear has now been tested
+ * four times and the numbers are the reason not to try a fifth. The attribute
+ * silences -Wunused-function without deleting the evidence. */
+__attribute__((unused))
 void rotate_band_bilinear(uint16_t *dst, const uint16_t *src,
                           int by, int first, int last, float angle_deg)
 {
