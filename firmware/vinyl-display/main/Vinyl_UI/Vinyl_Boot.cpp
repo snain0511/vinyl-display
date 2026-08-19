@@ -584,9 +584,24 @@ void Vinyl_Boot_DrawBand(uint16_t *band, int by, int rows)
                                       : mx0;
                     i++;                       /* consume the end word */
 
-                    const int y = c + (int)(((my - VINYL_LOTTIE_D / 2) * zoom) >> 8);
-                    const int r = y - by;
-                    if (r < 0 || r >= rows) continue;
+                    /* A source row covers `zoom/256` DESTINATION rows.
+                     *
+                     * Writing only the row `my` maps to leaves the rows
+                     * between it and the next source row untouched, and at the
+                     * 2x zoom this animation uses that is every other line -
+                     * the disc rendered as horizontal stripes with the white
+                     * ground showing through, which on the panel read as a
+                     * green field with an odd diagonal. The point path does not
+                     * have this problem only because its gaps are one pixel in
+                     * both axes and the eye fuses them; a solid fill makes it
+                     * obvious.
+                     *
+                     * So the span is filled from this source row's top edge to
+                     * the next one's, which tiles the disc with no seams at any
+                     * zoom. Both edges are derived the same way - map (my) and
+                     * map (my+1) - so adjacent spans meet exactly. */
+                    const int y0 = c + (int)(((my - VINYL_LOTTIE_D / 2) * zoom) >> 8);
+                    const int y1 = c + (int)((((my + 1) - VINYL_LOTTIE_D / 2) * zoom) >> 8) - 1;
 
                     int xa = c + (int)(((mx0 - VINYL_LOTTIE_D / 2) * zoom) >> 8);
                     /* +1 so the run covers the whole magnified last texel;
@@ -597,25 +612,30 @@ void Vinyl_Boot_DrawBand(uint16_t *band, int by, int rows)
                     if (xb > VINYL_RECORD_D - 1) xb = VINYL_RECORD_D - 1;
                     if (xb < xa) continue;
 
-                    uint16_t *rp = band + (size_t)r * VINYL_RECORD_D;
                     const uint32_t a = (uint32_t)layer;
+                    const uint16_t ink = pack565(BOOT_FG_R, BOOT_FG_G, BOOT_FG_B);
 
-                    /* Fully opaque and no iris: a straight fill. */
-                    if (a >= 256 && !iris_on) {
-                        const uint16_t ink = pack565(BOOT_FG_R, BOOT_FG_G, BOOT_FG_B);
-                        for (int x = xa; x <= xb; x++) rp[x] = ink;
-                        continue;
-                    }
-                    for (int x = xa; x <= xb; x++) {
-                        uint32_t aa = a;
-                        if (iris_on) {
-                            const int32_t ddx = x - c, ddy = y - c;
-                            const int32_t k = IRIS_KEEP(ddx * ddx + ddy * ddy);
-                            if (k <= 0) continue;
-                            aa = (aa * (uint32_t)k) >> 8;
+                    for (int yy = y0; yy <= y1; yy++) {
+                        const int r = yy - by;
+                        if (r < 0 || r >= rows) continue;
+                        uint16_t *rp = band + (size_t)r * VINYL_RECORD_D;
+
+                        /* Fully opaque and no iris: a straight fill. */
+                        if (a >= 256 && !iris_on) {
+                            for (int x = xa; x <= xb; x++) rp[x] = ink;
+                            continue;
                         }
-                        if (aa == 0) continue;
-                        rp[x] = blend_ink(rp[x], aa);
+                        for (int x = xa; x <= xb; x++) {
+                            uint32_t aa = a;
+                            if (iris_on) {
+                                const int32_t ddx = x - c, ddy = yy - c;
+                                const int32_t k = IRIS_KEEP(ddx * ddx + ddy * ddy);
+                                if (k <= 0) continue;
+                                aa = (aa * (uint32_t)k) >> 8;
+                            }
+                            if (aa == 0) continue;
+                            rp[x] = blend_ink(rp[x], aa);
+                        }
                     }
                     continue;
                 }
@@ -623,23 +643,45 @@ void Vinyl_Boot_DrawBand(uint16_t *band, int by, int rows)
                 const int32_t  mx = (int32_t)((e >> 8) & 0xFFF);
                 const int32_t  my = (int32_t)PT_Y(e);
 
-                const int x = c + (int)(((mx - VINYL_LOTTIE_D / 2) * zoom) >> 8);
-                const int y = c + (int)(((my - VINYL_LOTTIE_D / 2) * zoom) >> 8);
-                const int r = y - by;
-                if (r < 0 || r >= rows || x < 0 || x >= VINYL_RECORD_D) continue;
+                /* One source TEXEL, not one destination pixel.
+                 *
+                 * Same reasoning as the span above: at 2x zoom a source pixel
+                 * covers a 2x2 destination block, and writing only its top-left
+                 * corner leaves a lattice of untouched pixels. On the ring and
+                 * the rim that shows as a dotted, moth-eaten edge.
+                 *
+                 * Mapping both (mx, my) and (mx+1, my+1) and filling between
+                 * them tiles exactly, with no overlap and no gap, at any zoom -
+                 * including the breathing scale, which is not an integer. */
+                const int x0 = c + (int)(((mx - VINYL_LOTTIE_D / 2) * zoom) >> 8);
+                const int x1 = c + (int)((((mx + 1) - VINYL_LOTTIE_D / 2) * zoom) >> 8) - 1;
+                const int y0 = c + (int)(((my - VINYL_LOTTIE_D / 2) * zoom) >> 8);
+                const int y1 = c + (int)((((my + 1) - VINYL_LOTTIE_D / 2) * zoom) >> 8) - 1;
 
-                uint32_t a = ((e & 0xFF) * (uint32_t)layer) >> 8;
-                if (a == 0) continue;
-                /* Cut away by the handoff iris, exactly like the ground. */
-                if (iris_on) {
-                    const int32_t ddx = x - c, ddy = y - c;
-                    const int32_t k = IRIS_KEEP(ddx * ddx + ddy * ddy);
-                    if (k <= 0) continue;
-                    a = (a * (uint32_t)k) >> 8;
-                    if (a == 0) continue;
+                const uint32_t base = ((e & 0xFF) * (uint32_t)layer) >> 8;
+                if (base == 0) continue;
+                const bool is_ink = PT_IS_INK(e);
+
+                for (int yy = y0; yy <= y1; yy++) {
+                    const int r = yy - by;
+                    if (r < 0 || r >= rows) continue;
+                    uint16_t *rp = band + (size_t)r * VINYL_RECORD_D;
+                    for (int xx = (x0 < 0 ? 0 : x0);
+                         xx <= x1 && xx < VINYL_RECORD_D; xx++) {
+                        uint32_t a = base;
+                        /* Cut away by the handoff iris, exactly like the
+                         * ground. */
+                        if (iris_on) {
+                            const int32_t ddx = xx - c, ddy = yy - c;
+                            const int32_t k = IRIS_KEEP(ddx * ddx + ddy * ddy);
+                            if (k <= 0) continue;
+                            a = (a * (uint32_t)k) >> 8;
+                            if (a == 0) continue;
+                        }
+                        rp[xx] = is_ink ? blend_ink(rp[xx], a)
+                                        : blend_paper(rp[xx], a);
+                    }
                 }
-                uint16_t *px = band + (size_t)r * VINYL_RECORD_D + x;
-                *px = PT_IS_INK(e) ? blend_ink(*px, a) : blend_paper(*px, a);
             }
         }
     }
@@ -659,22 +701,45 @@ void Vinyl_Boot_DrawBand(uint16_t *band, int by, int rows)
             const uint32_t e = note_scat[i];
             const int y = (int)PT_Y(e);
             const int x = (int)((e >> 8) & 0xFFF);
-            const int r = y - by;
-            if (r < 0 || r >= rows) continue;
 
-            uint32_t a = ((e & 0xFF) * (uint32_t)layer) >> 8;
-            if (a == 0) continue;
-            if (iris_on) {
-                const int32_t ddx = x - c, ddy = y - c;
-                const int32_t k = IRIS_KEEP(ddx * ddx + ddy * ddy);
-                if (k <= 0) continue;
-                a = (a * (uint32_t)k) >> 8;
-                if (a == 0) continue;
+            const uint32_t base = ((e & 0xFF) * (uint32_t)layer) >> 8;
+            if (base == 0) continue;
+            const bool is_ink = PT_IS_INK(e);
+
+            /* 2x2 block per point, because the scatter magnifies by 2.
+             *
+             * The rotated coordinates are multiplied by 2 in Vinyl_Boot_Tick,
+             * so consecutive source pixels land two apart and a single-pixel
+             * write leaves every other row and column of the arcs blank. The
+             * arcs are thin strokes, so that is not a subtle artifact - it
+             * halves them into a dotted line.
+             *
+             * Filled here rather than by scattering four points because
+             * note_scat is sized to the source list and lives in internal
+             * SRAM; four times the entries would cost 8 KB of the scarcest
+             * memory on the board for information that is trivially derived. */
+            for (int dy = 0; dy < 2; dy++) {
+                const int yy = y + dy;
+                const int r = yy - by;
+                if (r < 0 || r >= rows || yy >= VINYL_DISPLAY_D) continue;
+                uint16_t *rp = band + (size_t)r * VINYL_RECORD_D;
+                for (int dx = 0; dx < 2; dx++) {
+                    const int xx = x + dx;
+                    if (xx < 0 || xx >= VINYL_RECORD_D) continue;
+                    uint32_t a = base;
+                    if (iris_on) {
+                        const int32_t ddx = xx - c, ddy = yy - c;
+                        const int32_t k = IRIS_KEEP(ddx * ddx + ddy * ddy);
+                        if (k <= 0) continue;
+                        a = (a * (uint32_t)k) >> 8;
+                        if (a == 0) continue;
+                    }
+                    /* The arcs are white in the source, and they read against
+                     * the black disc body they orbit, not against the ground. */
+                    rp[xx] = is_ink ? blend_ink(rp[xx], a)
+                                    : blend_paper(rp[xx], a);
+                }
             }
-            uint16_t *px = band + (size_t)r * VINYL_RECORD_D + x;
-            /* The arcs are white in the source, and they read against the
-             * black disc body they orbit rather than against the ground. */
-            *px = PT_IS_INK(e) ? blend_ink(*px, a) : blend_paper(*px, a);
         }
     }
 }
