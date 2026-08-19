@@ -48,7 +48,20 @@ typedef enum {
 #define VINYL_BOOT_INTRO_MS     1100
 
 /* Cross-dissolve from the boot visuals into the record. */
-#define VINYL_BOOT_HANDOFF_MS   520
+/* 760 ms, raised from 520.
+ *
+ * The handoff is an IRIS now, not a cross-dissolve, and it is matched to the
+ * track-change iris deliberately: the same motion means "new artwork is
+ * arriving" whether it is the first cover after boot or the fifth song of the
+ * evening, so the UI has one visual language instead of two unrelated
+ * transitions. A viewer learns it once.
+ *
+ * Longer than the 520 ms dissolve because an iris has further to travel - it
+ * opens from the centre to past the rim, where a dissolve happens everywhere
+ * at once - and because this is the moment the display first shows real
+ * content, which is worth a beat. At the paced 32 ms period it is ~24 frames,
+ * comfortably above the ~15 where the reveal starts to read as stepping. */
+#define VINYL_BOOT_HANDOFF_MS   760
 
 /* How long to wait for artwork AFTER the helper is connected before giving up
  * and showing the record anyway. Only ever reached by a track that genuinely

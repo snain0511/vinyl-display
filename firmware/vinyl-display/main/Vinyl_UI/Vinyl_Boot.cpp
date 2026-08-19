@@ -10,66 +10,50 @@
 
 /* ── The startup animation ──────────────────────────────────────────────────
  *
- * The artwork is the supplied Lottie file ("29 - Music"): a vinyl record with
- * label rings and a spindle hole, and a pair of sound-wave arcs that turn a
- * full revolution once a second.
+ * The artwork is the supplied player SVG: a BLACK VINYL DISC with a white label
+ * ring and a black centre dot, orbited by six white arcs that turn a full
+ * revolution roughly once a second.
  *
- * HOW IT GETS HERE. Lottie is JSON - bezier paths, keyframes, transforms -
- * and none of that is parsed on the device. tools/lottie_to_c.py rasterises
- * the two layers offline into 8-bit coverage masks and emits them as SPARSE
- * POINT LISTS: only lit pixels, packed as (y << 20) | (x << 8) | alpha. The
- * dense form was 57,600 bytes per mask of which ~96% were zeros; the sparse
- * form is ~1,500 points for the note and ~1,900 for the record, and the draw
- * loop iterates exactly the pixels it will paint.
+ * HOW IT GETS HERE. tools/svg_to_c.py parses the SVG offline - flattening the
+ * bezier paths, applying the nested transforms - and rasterises it into SPARSE
+ * POINT LISTS: only lit pixels, packed as
  *
- * The rotation is NOT baked. The source loops over 48 frames, but storing 48
- * rotated copies would cost 48x the memory and quantise the motion to the
- * source's frame rate. Instead the note's mask is exported with its rotation
- * anchor at the mask centre, and this file spins it with the same integer
- * sin/cos table the rest of the renderer uses - so the motion is continuous at
- * whatever rate the panel achieves, and costs two multiplies per point.
+ *     (y << 20) | (ink << 19) | (x << 8) | alpha
+ *
+ * The dense form would be 57,600 bytes per mask of which most is empty; the
+ * sparse form is ~14,500 points for the record (it is a filled disc, so it is
+ * mostly body) and ~730 for the arcs, and the draw loop iterates exactly the
+ * pixels it will paint. A per-row index means each band walks only its own
+ * slice rather than the whole list - getting that wrong cost 15 ms/frame once.
+ *
+ * THE INK BIT IS THE DIFFERENCE from the previous asset. That one was a single
+ * colour, so its mask needed coverage only. This artwork has two fills that
+ * both carry meaning - the black disc body and the white rings drawn on it - so
+ * every point records which it belongs to. Painting both from one colour turns
+ * the record into a featureless blob.
+ *
+ * The rotation is NOT baked. Storing N rotated copies would cost N times the
+ * memory and quantise the motion to whatever N is. Instead the arcs are
+ * exported about their own centre and spun here with an integer sin/cos table,
+ * so the motion is continuous at whatever rate the panel achieves and costs two
+ * multiplies per point.
  *
  * Composited into the record's band buffer, like the text and the ring: the
  * record is the only writer of panel pixels, and a second writer is the bug
  * this architecture exists to prevent. No framebuffer of its own, and no
  * allocation after init.
  *
- * COLOUR: exactly as authored. Every fill in the source is pure white or pure
- * black (verified: 8 white, 1 black), which is why only coverage is stored -
- * the mask IS the image. Coverage is therefore painted WHITE over the black
- * field, and the black centre disc is simply the field showing through where
- * the mask has no coverage.
+ * COLOUR: a WHITE ground with the artwork's own two fills over it. The SVG is
+ * drawn on white paper, and the disc is black because the artwork says so - not
+ * because the panel happens to be black underneath.
  *
- * An earlier revision tinted this amber, on the theory that a warm VU-meter
- * colour would make the intro feel like part of this UI rather than a stock
- * asset. On the panel it read as a muddy yellow: RGB565 green has 6 bits to
- * red and blue's 5, so an amber that looks right as three floats lands green-
- * heavy once quantised, and it was being applied to the record's rings as well
- * as the note. The asset was designed white-on-black; render it that way. */
+ * An earlier revision tinted everything amber, on the theory that a warm
+ * VU-meter colour would tie the intro to this UI. On the panel it read as a
+ * muddy yellow: RGB565 gives green 6 bits against red and blue's 5, so an amber
+ * that looks right as three floats lands green-heavy once quantised. Render the
+ * asset as authored. */
 
 static const char *BOOT_TAG = "VinylBoot";
-
-/* ── The intro is WHITE-GROUND, dark-artwork ────────────────────────────────
- *
- * The Lottie's own composition has no background layer: it is white shapes on
- * transparency, with one black fill for the label face. Rendered straight onto
- * the panel that gives white artwork on black, because black is what the band
- * loop memsets the frame to.
- *
- * The requested look is the other way round - a WHITE field with a BLACK record
- * in the middle - which is also how the asset reads in any Lottie previewer,
- * since those composite onto white paper by default. So the ground is filled
- * white here and the artwork's coverage is painted in ink.
- *
- * This is a straight inversion, not a re-authoring: the exported masks are pure
- * COVERAGE (see tools/lottie_to_c.py - it stores alpha only, precisely because
- * every fill in the source is pure white or pure black), so which colour the
- * coverage is painted in is a decision made here and nowhere else.
- *
- * Note the label centre comes out correct for free. The exporter skips the
- * black backdrop group and the rings are drawn with an even-odd hole, so the
- * centre of the disc simply has no coverage - and with a white ground it stays
- * white, exactly as the source shows it. */
 
 /* The ground: white. */
 #define BOOT_BG_565     0xFFFF
@@ -120,6 +104,15 @@ static uint32_t record_opa;          /* 0..256 */
 static int16_t  ground_x0[VINYL_DISPLAY_D];
 static int16_t  ground_x1[VINYL_DISPLAY_D];
 
+/* Handoff iris: the radius, in panel pixels, inside which the boot layer has
+ * been cut away and the record shows through. -1 outside the handoff.
+ *
+ * Feathered over IRIS_FEATHER px so the boundary is a soft ring rather than a
+ * hard circle - the same reasoning as the track-change iris, and the same
+ * width, because the two are meant to read as one effect. */
+#define IRIS_FEATHER 26
+static int32_t  frame_iris_r = -1;
+
 static int32_t  frame_layer;             /* 0..256 global fade */
 static int32_t  frame_zoom;              /* 8.8 record scale */
 static uint32_t note_scat[VINYL_LOTTIE_NOTE_N];   /* (y<<20)|(x<<8)|alpha */
@@ -134,6 +127,17 @@ static bool     frame_ready;
  * visuals come from the Lottie artwork as sparse point lists, so the draw loop
  * walks lit pixels directly and never asks how wide a row is. */
 
+/* Integer sqrt for the handoff iris' feather band. Only called for pixels
+ * actually inside the ring - a few thousand per frame during the handoff and
+ * none at all outside it. */
+static inline uint32_t isqrt_b(uint32_t v)
+{
+    if (v == 0) return 0;
+    uint32_t x = v, y = (x + 1) >> 1;
+    while (y < x) { x = y; y = (x + v / x) >> 1; }
+    return x;
+}
+
 static inline uint16_t pack565(uint32_t r, uint32_t g, uint32_t b)
 {
     return (uint16_t)((r << 11) | (g << 5) | b);
@@ -145,15 +149,37 @@ static inline uint16_t pack565(uint32_t r, uint32_t g, uint32_t b)
  * ((s - d) * a >> 8) + d underflows across channel boundaries when a channel
  * of src is darker than dst - that bug rendered near-white text magenta once
  * already (see blend565 in Vinyl_Record.cpp). Not repeating it here. */
-static inline uint16_t blend_fg(uint16_t dst, uint32_t a)
+static inline uint16_t blend_to(uint16_t dst, uint32_t a,
+                               uint32_t sr, uint32_t sg, uint32_t sb)
 {
     if (a == 0) return dst;
-    if (a >= 256) return pack565(BOOT_FG_R, BOOT_FG_G, BOOT_FG_B);
+    if (a >= 256) return pack565(sr, sg, sb);
     const uint32_t inv = 256 - a;
-    const uint32_t r = (((dst >> 11) & 0x1F) * inv + BOOT_FG_R * a) >> 8;
-    const uint32_t g = (((dst >>  5) & 0x3F) * inv + BOOT_FG_G * a) >> 8;
-    const uint32_t b = (( dst        & 0x1F) * inv + BOOT_FG_B * a) >> 8;
+    const uint32_t r = (((dst >> 11) & 0x1F) * inv + sr * a) >> 8;
+    const uint32_t g = (((dst >>  5) & 0x3F) * inv + sg * a) >> 8;
+    const uint32_t b = (( dst        & 0x1F) * inv + sb * a) >> 8;
     return pack565(r, g, b);
+}
+
+/* The two fills the artwork actually uses.
+ *
+ * The previous asset was a single colour and its mask carried coverage only.
+ * This one has a black disc BODY with white rings and a spindle drawn on top,
+ * so each mask point records which of the two it belongs to (bit 19; see
+ * tools/svg_to_c.py). Painting both from one colour is exactly what would
+ * turn the record into a featureless blob.
+ *
+ * The bit lives in the y field, so every read of y must mask it off. */
+#define PT_IS_INK(e)   (((e) >> 19) & 1u)
+#define PT_Y(e)        (((e) >> 20) & 0x7FFu)
+
+static inline uint16_t blend_ink(uint16_t dst, uint32_t a)
+{
+    return blend_to(dst, a, BOOT_FG_R, BOOT_FG_G, BOOT_FG_B);
+}
+static inline uint16_t blend_paper(uint16_t dst, uint32_t a)
+{
+    return blend_to(dst, a, 31, 63, 31);      /* white */
 }
 
 /* Smoothstep, 0..256 in and out. Eases both ends so nothing starts or stops
@@ -339,9 +365,32 @@ void Vinyl_Boot_Tick(void)
         frame_layer = smoothstep256((int32_t)((in_state_ms * 256) / 260));
         if (frame_layer < 1) frame_layer = 1;
     } else if (state == VINYL_BOOT_HANDOFF) {
-        frame_layer = 256 - (int32_t)record_opa;
+        /* The boot layer does NOT fade out globally any more.
+         *
+         * It is cut away by an expanding iris instead (see frame_iris_r and
+         * the ground fill), matching the track-change reveal so the display
+         * has one motion for "new artwork arriving" rather than two. A global
+         * fade here would have the logo ghosting over the album art through
+         * the whole transition; the iris removes it cleanly, from the centre
+         * out, and the artwork underneath is never veiled. */
+        frame_layer = 256;
     }
     if (frame_layer <= 0) { frame_ready = false; return; }
+
+    /* Iris radius for the handoff, in whole pixels.
+     *
+     * Negative outside the handoff, which the draw path reads as "no iris" -
+     * the boot layer covers everything, as it does through INTRO and CONNECT.
+     *
+     * Reaches past the panel corner (340 = 480/2 * sqrt2, rounded up) so the
+     * last frame genuinely clears every pixel; stopping at the disc radius
+     * would leave the corners showing boot ground until the state flips. */
+    if (state == VINYL_BOOT_HANDOFF) {
+        const int32_t t = (int32_t)((in_state_ms * 256) / VINYL_BOOT_HANDOFF_MS);
+        frame_iris_r = (340 + IRIS_FEATHER) * smoothstep256(t) / 256;
+    } else {
+        frame_iris_r = -1;
+    }
 
     /* Breathing scale for the record, 8.8, centred on 2.0x. A completely
      * static image during a wait reads as a hung device. */
@@ -372,7 +421,7 @@ void Vinyl_Boot_Tick(void)
     for (uint32_t i = 0; i < vinyl_lottie_note_len; i++) {
         const uint32_t e = vinyl_lottie_note[i];
         const int32_t mx = (int32_t)((e >> 8) & 0xFFF) - VINYL_LOTTIE_D / 2;
-        const int32_t my = (int32_t)(e >> 20)          - VINYL_LOTTIE_D / 2;
+        const int32_t my = (int32_t)PT_Y(e)            - VINYL_LOTTIE_D / 2;
         const int y = c + (int)(((mx * sn + my * cs) >> 8) * 2);
         const int x = c + (int)(((mx * cs - my * sn) >> 8) * 2);
         if (y < 0 || y >= VINYL_DISPLAY_D || x < 0 || x >= VINYL_RECORD_D) continue;
@@ -390,11 +439,12 @@ void Vinyl_Boot_Tick(void)
     for (uint32_t i = 0; i < vinyl_lottie_note_len; i++) {
         const uint32_t e = vinyl_lottie_note[i];
         const int32_t mx = (int32_t)((e >> 8) & 0xFFF) - VINYL_LOTTIE_D / 2;
-        const int32_t my = (int32_t)(e >> 20)          - VINYL_LOTTIE_D / 2;
+        const int32_t my = (int32_t)PT_Y(e)            - VINYL_LOTTIE_D / 2;
         const int y = c + (int)(((mx * sn + my * cs) >> 8) * 2);
         const int x = c + (int)(((mx * cs - my * sn) >> 8) * 2);
         if (y < 0 || y >= VINYL_DISPLAY_D || x < 0 || x >= VINYL_RECORD_D) continue;
-        note_scat[count[y]++] = ((uint32_t)y << 20) | ((uint32_t)x << 8) | (e & 0xFF);
+        note_scat[count[y]++] = ((uint32_t)y << 20) | (e & (1u << 19))
+                              | ((uint32_t)x << 8) | (e & 0xFF);
     }
 
     frame_ready = true;
@@ -410,6 +460,30 @@ void Vinyl_Boot_DrawBand(uint16_t *band, int by, int rows)
     const int c = VINYL_DISPLAY_D / 2;
     const int32_t layer = frame_layer;
 
+    /* ── The handoff iris ──────────────────────────────────────────────────
+     *
+     * During the handoff the boot layer is cut away from the centre outward,
+     * revealing the record underneath. `iris_in2`/`iris_out2` are the squared
+     * radii of the feather band, so the per-row test below is integer and
+     * needs no sqrt on the common path - a row is usually entirely inside or
+     * entirely outside the ring.
+     *
+     * Matched to the track-change iris in both shape and feather width, on
+     * purpose: one motion for "new artwork is arriving", learned once. */
+    const int32_t ir  = frame_iris_r;
+    const bool    iris_on = (ir >= 0);
+    const int32_t iris_in  = iris_on ? (ir - IRIS_FEATHER) : 0;
+    const int32_t iris_in2 = (iris_in > 0) ? iris_in * iris_in : 0;
+    const int32_t iris_out2 = iris_on ? ir * ir : 0;
+
+    /* How much of the boot layer survives at squared radius d2, 0..256. */
+    #define IRIS_KEEP(d2)                                                     \
+        (!iris_on ? 256                                                       \
+         : ((d2) <= iris_in2 ? 0                                              \
+            : ((d2) >= iris_out2 ? 256                                        \
+               : (((int32_t)isqrt_b((uint32_t)(d2)) - iris_in) * 256          \
+                  / (IRIS_FEATHER ? IRIS_FEATHER : 1)))))
+
     /* ── The white ground ──────────────────────────────────────────────────
      *
      * This fill is what was missing, and its absence is why the intro showed
@@ -419,9 +493,9 @@ void Vinyl_Boot_DrawBand(uint16_t *band, int by, int rows)
      * the "background" was simply whatever the record left behind.
      *
      * Filled at `layer` opacity rather than unconditionally, so the ground
-     * fades up from black at power-on and fades back down across the handoff -
-     * the record then emerges from underneath the white rather than having it
-     * cut away. At layer == 256 this is a plain memset-equivalent run.
+     * fades up from black at power-on. Across the handoff it is not faded at
+     * all - the iris removes it instead, which is what keeps the album art
+     * unveiled rather than showing through a translucent white sheet.
      *
      * Bounded by the DISC, not the panel: outside the inscribed circle the
      * panel is black in every other state of this UI, and a white square with
@@ -441,17 +515,26 @@ void Vinyl_Boot_DrawBand(uint16_t *band, int by, int rows)
             const int x0 = ground_x0[y], x1 = ground_x1[y];
             if (x1 < x0) continue;
             uint16_t *row = band + (size_t)r * VINYL_RECORD_D;
-            if (a >= 256) {
+            const int32_t dy = y - c, dy2 = dy * dy;
+
+            if (a >= 256 && !iris_on) {
                 for (int x = x0; x <= x1; x++) row[x] = BOOT_BG_565;
             } else {
-                /* Fading: mix the ground toward what the record already put
-                 * in the band, so the two cross over smoothly. */
+                /* Per-pixel opacity: the power-on ramp (`a`) times whatever the
+                 * iris has not yet cut away. Both are 0..256, so one multiply
+                 * and a shift combines them. */
                 for (int x = x0; x <= x1; x++) {
+                    const int32_t dx = x - c;
+                    const int32_t k = IRIS_KEEP(dx * dx + dy2);
+                    if (k <= 0) continue;             /* fully revealed */
+                    const uint32_t o = ((uint32_t)k * a) >> 8;
+                    if (o == 0) continue;
+                    if (o >= 256) { row[x] = BOOT_BG_565; continue; }
                     const uint16_t d = row[x];
-                    const uint32_t inv = 256 - a;
-                    const uint32_t rr = (((d >> 11) & 0x1F) * inv + 31 * a) >> 8;
-                    const uint32_t gg = (((d >>  5) & 0x3F) * inv + 63 * a) >> 8;
-                    const uint32_t bb = (( d        & 0x1F) * inv + 31 * a) >> 8;
+                    const uint32_t inv = 256 - o;
+                    const uint32_t rr = (((d >> 11) & 0x1F) * inv + 31 * o) >> 8;
+                    const uint32_t gg = (((d >>  5) & 0x3F) * inv + 63 * o) >> 8;
+                    const uint32_t bb = (( d        & 0x1F) * inv + 31 * o) >> 8;
                     row[x] = (uint16_t)((rr << 11) | (gg << 5) | bb);
                 }
             }
@@ -477,17 +560,25 @@ void Vinyl_Boot_DrawBand(uint16_t *band, int by, int rows)
             for (uint32_t i = vinyl_lottie_record_rows[sy0]; i < i1; i++) {
                 const uint32_t e = vinyl_lottie_record[i];
                 const int32_t  mx = (int32_t)((e >> 8) & 0xFFF);
-                const int32_t  my = (int32_t)(e >> 20);
+                const int32_t  my = (int32_t)PT_Y(e);
 
                 const int x = c + (int)(((mx - VINYL_LOTTIE_D / 2) * zoom) >> 8);
                 const int y = c + (int)(((my - VINYL_LOTTIE_D / 2) * zoom) >> 8);
                 const int r = y - by;
                 if (r < 0 || r >= rows || x < 0 || x >= VINYL_RECORD_D) continue;
 
-                const uint32_t a = ((e & 0xFF) * (uint32_t)layer) >> 8;
+                uint32_t a = ((e & 0xFF) * (uint32_t)layer) >> 8;
                 if (a == 0) continue;
+                /* Cut away by the handoff iris, exactly like the ground. */
+                if (iris_on) {
+                    const int32_t ddx = x - c, ddy = y - c;
+                    const int32_t k = IRIS_KEEP(ddx * ddx + ddy * ddy);
+                    if (k <= 0) continue;
+                    a = (a * (uint32_t)k) >> 8;
+                    if (a == 0) continue;
+                }
                 uint16_t *px = band + (size_t)r * VINYL_RECORD_D + x;
-                *px = blend_fg(*px, a);
+                *px = PT_IS_INK(e) ? blend_ink(*px, a) : blend_paper(*px, a);
             }
         }
     }
@@ -505,15 +596,24 @@ void Vinyl_Boot_DrawBand(uint16_t *band, int by, int rows)
         const uint32_t i1 = note_rows[y1];
         for (uint32_t i = note_rows[y0]; i < i1; i++) {
             const uint32_t e = note_scat[i];
-            const int y = (int)(e >> 20);
+            const int y = (int)PT_Y(e);
             const int x = (int)((e >> 8) & 0xFFF);
             const int r = y - by;
             if (r < 0 || r >= rows) continue;
 
-            const uint32_t a = ((e & 0xFF) * (uint32_t)layer) >> 8;
+            uint32_t a = ((e & 0xFF) * (uint32_t)layer) >> 8;
             if (a == 0) continue;
+            if (iris_on) {
+                const int32_t ddx = x - c, ddy = y - c;
+                const int32_t k = IRIS_KEEP(ddx * ddx + ddy * ddy);
+                if (k <= 0) continue;
+                a = (a * (uint32_t)k) >> 8;
+                if (a == 0) continue;
+            }
             uint16_t *px = band + (size_t)r * VINYL_RECORD_D + x;
-            *px = blend_fg(*px, a);
+            /* The arcs are white in the source, and they read against the
+             * black disc body they orbit rather than against the ground. */
+            *px = PT_IS_INK(e) ? blend_ink(*px, a) : blend_paper(*px, a);
         }
     }
 }

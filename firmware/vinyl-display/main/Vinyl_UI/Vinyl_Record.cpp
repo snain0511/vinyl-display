@@ -428,6 +428,19 @@ inline uint16_t lerp565(uint16_t a, uint16_t b, uint32_t f)
     return (uint16_t)((ox >> 16) | ox);
 }
 
+/* Integer square root, Newton. Declared here because the iris in xfade_step
+ * needs it and the scanline compositor's own isqrt32 is defined much further
+ * down the file (it lives with the ISR-context code, where float is forbidden).
+ * Same algorithm; kept separate rather than hoisted so the scanline section
+ * stays self-contained and can be read without reference to this one. */
+inline uint32_t isqrt_xf(uint32_t v)
+{
+    if (v == 0) return 0;
+    uint32_t x = v, y = (x + 1) >> 1;
+    while (y < x) { x = y; y = (x + v / x) >> 1; }
+    return x;
+}
+
 /* ── Bilinear from a 32-bit paired read ──────────────────────────────────────
  *
  * Taken from SPNFY's docs/ROTATION_RENDERING.md, which measured the same naive
@@ -2249,19 +2262,145 @@ static void xfade_step()
     if (y1 > VINYL_RECORD_SRC_D) y1 = VINYL_RECORD_SRC_D;
     xfade_row = (y1 >= VINYL_RECORD_SRC_D) ? 0 : y1;
 
+    /* ── The iris reveal ───────────────────────────────────────────────────
+     *
+     * The new cover grows outward from the label instead of the whole image
+     * dissolving at once. Motivated by the object: a record meets the platter
+     * at its centre, so a centre-out reveal is the motion the thing itself
+     * makes.
+     *
+     * WHY NOT THE RADIAL WIPE, which was the first choice. It is the more
+     * characterful effect - a stylus sweeping round - but it cannot be smooth
+     * at this frame rate, and smoothness was the stated condition. The
+     * arithmetic, at the 900 ms fade and the paced 32 ms period:
+     *
+     *     28 frames -> 12.8 degrees per frame
+     *     at the rim (r=237) that is a 52.9 px jump per frame
+     *
+     * A feathered edge does not save it: an edge that teleports 53 px still
+     * reads as a stepping sweep hand rather than a reveal, and to hide a step
+     * that large the feather would have to span ~13 degrees - most of a
+     * quadrant, at which point it is an angular gradient, not a wipe.
+     *
+     * The iris moves 237/28 = 8.4 px of RADIUS per frame, and with a feather
+     * of comparable width the edge overlaps itself from one frame to the next.
+     * That is the difference between continuous and stepping, and it is a
+     * property of the geometry rather than of the blending.
+     *
+     * ROTATION-SAFE BY CONSTRUCTION. This runs on the SOURCE, before rotation,
+     * and the reveal is radial about the source centre - which is the same
+     * point the disc turns about. A source pixel keeps its radius under
+     * rotation, so the iris cannot smear or wobble as the record spins. This
+     * is the identical argument that lets the vignette be baked once per track
+     * (see Vinyl_Record_SetArt); anything directional here would NOT be safe.
+     *
+     * EDGE, in 8.8 fixed point. `edge` is the radius the reveal has reached and
+     * `feather` the width over which it ramps, both scaled by 256 so the
+     * per-pixel work stays integer. A pixel inside the edge is fully new,
+     * outside is fully old, and between the two it lerps - so the boundary is
+     * a soft ring rather than a hard circle.
+     *
+     * The radius is eased by the same smoothstep the crossfade used, so the
+     * iris starts and ends gently instead of snapping open. */
+    const int cx = VINYL_RECORD_SRC_D / 2;
+
+    /* Reach past the corner, or the corners of the square source never fill.
+     * The disc only reads the inscribed circle, but the source is square and
+     * the rotation samples from it at every angle. */
+    constexpr int32_t IRIS_MAX_R = (int32_t)(VINYL_RECORD_SRC_D * 0.75f);
+    constexpr int32_t FEATHER    = 26;      /* px; ~3 frames of travel */
+
+    /* ts already carries the smoothstep, so the radius inherits the easing. */
+    const int32_t edge_r = (IRIS_MAX_R + FEATHER) * ts / 256;
+
     for (int y = y0; y < y1; y++) {
         uint16_t *srow = src + (size_t)(y + SRC_MARGIN) * SRC_STRIDE + SRC_MARGIN;
         const uint16_t *orow = od + (size_t)y * VINYL_RECORD_SRC_D;
         const uint16_t *nrow = nw + (size_t)y * VINYL_RECORD_SRC_D;
 
-        for (int x = 0; x < VINYL_RECORD_SRC_D; x++) {
-            const uint16_t a = orow[x], b = nrow[x];
-            const uint32_t r = (((a >> 11) & 0x1F) * inv + ((b >> 11) & 0x1F) * ts) >> 8;
-            const uint32_t g = (((a >>  5) & 0x3F) * inv + ((b >>  5) & 0x3F) * ts) >> 8;
-            const uint32_t bl = ((a & 0x1F) * inv + (b & 0x1F) * ts) >> 8;
-            srow[x] = (uint16_t)((r << 11) | (g << 5) | bl);
+        const int32_t dy  = y - cx;
+        const int32_t dy2 = dy * dy;
+
+        /* Solve for the two x where the ring boundary crosses this row, so the
+         * fully-old and fully-new spans are memcpy-fast and only the feathered
+         * band pays per-pixel arithmetic.
+         *
+         * inner: radius edge_r - FEATHER (everything inside is fully new)
+         * outer: radius edge_r           (everything outside is fully old)
+         *
+         * A row that the ring does not reach at all is handled by the spans
+         * collapsing, which falls out of the clamping below without a branch. */
+        const int32_t ri = edge_r - FEATHER;
+        const int32_t ro = edge_r;
+
+        int xi0 = cx, xi1 = cx - 1;          /* fully-new span, inclusive */
+        if (ri > 0 && dy2 < ri * ri) {
+            const int32_t h = (int32_t)isqrt_xf((uint32_t)(ri * ri - dy2));
+            xi0 = cx - h; xi1 = cx + h;
+            if (xi0 < 0) xi0 = 0;
+            if (xi1 > VINYL_RECORD_SRC_D - 1) xi1 = VINYL_RECORD_SRC_D - 1;
+        }
+
+        int xo0 = cx, xo1 = cx - 1;          /* outer extent of the feather */
+        if (ro > 0 && dy2 < ro * ro) {
+            const int32_t h = (int32_t)isqrt_xf((uint32_t)(ro * ro - dy2));
+            xo0 = cx - h; xo1 = cx + h;
+            if (xo0 < 0) xo0 = 0;
+            if (xo1 > VINYL_RECORD_SRC_D - 1) xo1 = VINYL_RECORD_SRC_D - 1;
+        }
+
+        /* Fully new: straight copy, no blend. */
+        if (xi1 >= xi0) {
+            memcpy(srow + xi0, nrow + xi0,
+                   (size_t)(xi1 - xi0 + 1) * sizeof(uint16_t));
+        }
+
+        /* The two feathered arcs, left and right of the new core. Everything
+         * outside [xo0, xo1] keeps the old art, which is already in `srow`
+         * from the snapshot - so those pixels need no work at all. */
+        for (int pass = 0; pass < 2; pass++) {
+            int fx0, fx1;
+            if (pass == 0) { fx0 = xo0;      fx1 = xi0 - 1; }
+            else           { fx0 = xi1 + 1;  fx1 = xo1;     }
+            if (fx1 < fx0) continue;
+
+            for (int x = fx0; x <= fx1; x++) {
+                const int32_t dx = x - cx;
+                const int32_t d2 = dx * dx + dy2;
+                const int32_t d  = (int32_t)isqrt_xf((uint32_t)d2);
+
+                /* 0 at the outer edge, 256 at the inner: how much of the NEW
+                 * art shows at this radius. */
+                int32_t k = ((ro - d) * 256) / (FEATHER ? FEATHER : 1);
+                if (k < 0)   k = 0;
+                if (k > 256) k = 256;
+
+                const uint16_t a = orow[x], b = nrow[x];
+                const uint32_t ik = 256 - (uint32_t)k;
+                const uint32_t r = (((a >> 11) & 0x1F) * ik + ((b >> 11) & 0x1F) * k) >> 8;
+                const uint32_t g = (((a >>  5) & 0x3F) * ik + ((b >>  5) & 0x3F) * k) >> 8;
+                const uint32_t bl = ((a & 0x1F) * ik + (b & 0x1F) * k) >> 8;
+                srow[x] = (uint16_t)((r << 11) | (g << 5) | bl);
+            }
+        }
+
+        /* Old art outside the iris.
+         *
+         * Restored explicitly rather than left alone, because a slice may be
+         * revisited on a later pass when the iris has grown - and without this
+         * a pixel the previous pass wrote as blended would keep that stale
+         * value instead of returning to the old art. Cheap: a memcpy of the
+         * two outer runs. */
+        if (xo0 > 0) {
+            memcpy(srow, orow, (size_t)xo0 * sizeof(uint16_t));
+        }
+        if (xo1 < VINYL_RECORD_SRC_D - 1) {
+            const int n = VINYL_RECORD_SRC_D - 1 - xo1;
+            memcpy(srow + xo1 + 1, orow + xo1 + 1, (size_t)n * sizeof(uint16_t));
         }
     }
+
+    (void)inv;   /* the uniform blend is gone; ts drives the radius instead */
 }
 
 /* Stage timings, us, averaged by the caller's report. Kept so the cost of the
