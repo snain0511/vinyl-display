@@ -232,7 +232,42 @@ static void Vinyl_SelfTest(lv_timer_t *t)
  * faster. That is the right trade: a steady 31 FPS looks materially smoother
  * than a 28-31 FPS sawtooth, because smooth motion is about the CONSISTENCY of
  * the step, not its size. */
-#define FRAME_PERIOD_MIN_US  32000
+/* 44 ms. Raised from 32 after measuring WHY the stutter survived the pacing
+ * fix, which is a different reason than the one that motivated it.
+ *
+ * The draw cost is ANGLE-DEPENDENT once real artwork is loaded, by about 1.6x
+ * between the best and worst rotation angle. That is not new - the handoff
+ * measured it at 1.6x and set it aside as second-order - but it is exactly
+ * what this floor has to be sized against, and 32 ms was below the worst case:
+ *
+ *     blank disc      rotate 16.2-16.4 ms   (uniform source: every angle same)
+ *     384 px artwork  rotate 18.7-31.4 ms   (ratio 1.68)
+ *     320 px artwork  rotate 16.8-24.5 ms   (ratio 1.46)
+ *
+ * With a 32 ms floor the cheap angles were paced and the expensive ones
+ * overran, so the deadline re-anchored and the period became draw + 4 ms. The
+ * period therefore ALTERNATED between 32 ms and ~41 ms in step with the
+ * rotation - measured as "period 37000-40002" where it should have read a flat
+ * 32000. A period that swings with the angle is precisely the judder the
+ * pacing exists to remove; the floor was simply in the wrong place.
+ *
+ * 44 ms clears the worst angle (rotate 31.4 + push 9.9 + scrim 2.5 = 43.8) with
+ * the whole range underneath it, so every frame hits the same deadline and the
+ * angular step is constant. It costs frame rate on the cheap angles - a flat
+ * 22.7 FPS rather than a 25-32 FPS sawtooth - and that is the right trade for
+ * the same reason as before: smooth motion is about the CONSISTENCY of the
+ * step, not its size. A steady 22.7 reads better than a variable 28.
+ *
+ * The source size was tested as an alternative and does NOT fix this. 320 px
+ * lowers the peak but keeps the 1.46x swing, and nothing that fits in internal
+ * SRAM (~218 px at this reserve) is worth the sharpness. The angle-dependence
+ * is a property of walking a large PSRAM buffer at a rotated stride, so the
+ * only real cures are a smaller source or a tile/Morton swizzle of it - and the
+ * handoff already priced the swizzle at 10-20%% for a rewrite.
+ *
+ * If the draw ever gets genuinely faster, LOWER THIS to match. It is a floor
+ * sized to a measurement, not a constant. */
+#define FRAME_PERIOD_MIN_US  44000
 
 /* Prints render telemetry from core 0.
  *
