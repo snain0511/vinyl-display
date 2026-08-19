@@ -18,7 +18,7 @@
  * bezier paths, applying the nested transforms - and rasterises it into SPARSE
  * POINT LISTS: only lit pixels, packed as
  *
- *     (y << 20) | (ink << 19) | (x << 8) | alpha
+ *     (ink << 31) | (y << 20) | (x << 8) | alpha
  *
  * The dense form would be 57,600 bytes per mask of which most is empty; the
  * sparse form is ~14,500 points for the record (it is a filled disc, so it is
@@ -165,12 +165,17 @@ static inline uint16_t blend_to(uint16_t dst, uint32_t a,
  *
  * The previous asset was a single colour and its mask carried coverage only.
  * This one has a black disc BODY with white rings and a spindle drawn on top,
- * so each mask point records which of the two it belongs to (bit 19; see
+ * so each mask point records which of the two it belongs to (bit 31; see
  * tools/svg_to_c.py). Painting both from one colour is exactly what would
  * turn the record into a featureless blob.
  *
  * The bit lives in the y field, so every read of y must mask it off. */
-#define PT_IS_INK(e)   (((e) >> 19) & 1u)
+/* Bit 31, NOT 19. The x field is (e >> 8) & 0xFFF - twelve bits spanning
+ * 8..19 - so a flag at 19 sits inside the coordinate and corrupts it. That was
+ * a real bug: every ink pixel decoded with x offset by 2048, the whole black
+ * disc body landed off-mask and vanished, and the panel showed a green field
+ * with a stray arc. y needs 11 bits (20..30), so bit 31 is genuinely free. */
+#define PT_IS_INK(e)   (((e) >> 31) & 1u)
 #define PT_Y(e)        (((e) >> 20) & 0x7FFu)
 
 static inline uint16_t blend_ink(uint16_t dst, uint32_t a)
@@ -443,7 +448,7 @@ void Vinyl_Boot_Tick(void)
         const int y = c + (int)(((mx * sn + my * cs) >> 8) * 2);
         const int x = c + (int)(((mx * cs - my * sn) >> 8) * 2);
         if (y < 0 || y >= VINYL_DISPLAY_D || x < 0 || x >= VINYL_RECORD_D) continue;
-        note_scat[count[y]++] = ((uint32_t)y << 20) | (e & (1u << 19))
+        note_scat[count[y]++] = ((uint32_t)y << 20) | (e & (1u << 31))
                               | ((uint32_t)x << 8) | (e & 0xFF);
     }
 
@@ -559,6 +564,62 @@ void Vinyl_Boot_DrawBand(uint16_t *band, int by, int rows)
             const uint32_t i1 = vinyl_lottie_record_rows[sy1];
             for (uint32_t i = vinyl_lottie_record_rows[sy0]; i < i1; i++) {
                 const uint32_t e = vinyl_lottie_record[i];
+
+                /* ── Span record ───────────────────────────────────────────
+                 *
+                 * alpha == 0 marks a run of fully-opaque ink, with the run's
+                 * last source column in the FOLLOWING word. This artwork is a
+                 * filled disc, so 96% of its ink is a solid interior run - as
+                 * individual points that was ~13,000 blend calls per frame and
+                 * measured 15.4 ms, half the frame budget, for what is
+                 * ultimately a fill.
+                 *
+                 * The rim stays as points: its coverage genuinely varies per
+                 * pixel and that is what keeps the disc edge smooth. */
+                if ((e & 0xFF) == 0) {
+                    const int32_t mx0 = (int32_t)((e >> 8) & 0xFFF);
+                    const int32_t my  = (int32_t)PT_Y(e);
+                    const int32_t mx1 = (i + 1 < i1)
+                                      ? (int32_t)(vinyl_lottie_record[i + 1] & 0xFFF)
+                                      : mx0;
+                    i++;                       /* consume the end word */
+
+                    const int y = c + (int)(((my - VINYL_LOTTIE_D / 2) * zoom) >> 8);
+                    const int r = y - by;
+                    if (r < 0 || r >= rows) continue;
+
+                    int xa = c + (int)(((mx0 - VINYL_LOTTIE_D / 2) * zoom) >> 8);
+                    /* +1 so the run covers the whole magnified last texel;
+                     * without it a 1 px seam appears between adjacent spans at
+                     * 2x zoom, which reads as a faint radial crack. */
+                    int xb = c + (int)((((mx1 + 1) - VINYL_LOTTIE_D / 2) * zoom) >> 8) - 1;
+                    if (xa < 0) xa = 0;
+                    if (xb > VINYL_RECORD_D - 1) xb = VINYL_RECORD_D - 1;
+                    if (xb < xa) continue;
+
+                    uint16_t *rp = band + (size_t)r * VINYL_RECORD_D;
+                    const uint32_t a = (uint32_t)layer;
+
+                    /* Fully opaque and no iris: a straight fill. */
+                    if (a >= 256 && !iris_on) {
+                        const uint16_t ink = pack565(BOOT_FG_R, BOOT_FG_G, BOOT_FG_B);
+                        for (int x = xa; x <= xb; x++) rp[x] = ink;
+                        continue;
+                    }
+                    for (int x = xa; x <= xb; x++) {
+                        uint32_t aa = a;
+                        if (iris_on) {
+                            const int32_t ddx = x - c, ddy = y - c;
+                            const int32_t k = IRIS_KEEP(ddx * ddx + ddy * ddy);
+                            if (k <= 0) continue;
+                            aa = (aa * (uint32_t)k) >> 8;
+                        }
+                        if (aa == 0) continue;
+                        rp[x] = blend_ink(rp[x], aa);
+                    }
+                    continue;
+                }
+
                 const int32_t  mx = (int32_t)((e >> 8) & 0xFFF);
                 const int32_t  my = (int32_t)PT_Y(e);
 

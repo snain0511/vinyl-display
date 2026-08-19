@@ -3,7 +3,7 @@
 
 #define VINYL_LOTTIE_D 240
 #define VINYL_LOTTIE_NOTE_N 728
-#define VINYL_LOTTIE_RECORD_N 14518
+#define VINYL_LOTTIE_RECORD_N 2014
 
 #ifdef __cplusplus
 extern "C" {

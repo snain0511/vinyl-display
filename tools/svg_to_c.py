@@ -248,23 +248,72 @@ def render(svg, want_spin, out_d, anchor_centre):
 def emit(name, ink, paper, out):
     """Sparse point list, sorted by row, with an ink/paper bit per point.
 
-    Packing: (y << 20) | (x << 8) | alpha, and bit 19 set means INK (the black
-    disc body) rather than PAPER (the white rings). Two masks in one list keeps
-    the firmware to a single walk per band.
+    Packing: (ink << 31) | (y << 20) | (x << 8) | alpha.
+
+    THE INK BIT IS AT 31, NOT 19, and that placement is load-bearing. The x
+    field is read as (v >> 8) & 0xFFF - twelve bits, spanning 8..19 - so a flag
+    at bit 19 lands INSIDE it and corrupts the coordinate. Every ink pixel then
+    decodes with x offset by 2048, i.e. far off a 240 px mask, so the entire
+    black disc body vanishes and only the stray white points survive. On the
+    panel that read as a green field with an odd partial arc, which looks
+    nothing like a bit-packing fault and cost a debugging session.
+
+    Bit 31 is free: y needs 11 bits (20..30) for a 240-row mask and the word is
+    unsigned, so the top bit carries nothing else.
     """
     w, h = ink.width, ink.height
     ip = list(ink.getdata())
     pp = list(paper.getdata())
 
+    # RUN-LENGTH THE SOLID INTERIOR.
+    #
+    # This artwork is a filled disc, so 96% of its ink points are fully opaque
+    # and sit in one contiguous run per row - emitting them individually costs
+    # the firmware 13,000 blend calls per frame for what is a memset. Measured
+    # before this: the boot layer took 15.4 ms/frame, half the budget.
+    #
+    # A fully-opaque interior run is emitted as a single SPAN record and the
+    # firmware fills it directly. Only the antialiased rim, where coverage is
+    # partial and genuinely varies per pixel, stays as points.
+    #
+    # Span records are marked by alpha == 0, which is otherwise impossible (a
+    # point below ALPHA_FLOOR is dropped), and carry the run's end column in
+    # the low byte's place:
+    #
+    #     span:  (1 << 31) | (y << 20) | (x0 << 8) | 0x00,  then x1 in the next
+    #            word's low 12 bits
+    #
+    # Simpler: emit the span as TWO words, the second holding x1. The firmware
+    # reads a zero alpha as "this is a span, the next word ends it".
     rows = [[] for _ in range(h)]
-    for i in range(w * h):
-        y, x = divmod(i, w)
-        a_ink, a_pap = ip[i], pp[i]
-        # Paper wins where both cover: the rings are drawn ON the disc.
-        if a_pap >= ALPHA_FLOOR:
-            rows[y].append((y << 20) | (x << 8) | a_pap)
-        elif a_ink >= ALPHA_FLOOR:
-            rows[y].append((1 << 19) | (y << 20) | (x << 8) | a_ink)
+    for y in range(h):
+        x = 0
+        while x < w:
+            i = y * w + x
+            a_ink, a_pap = ip[i], pp[i]
+            # Paper wins where both cover: the rings are drawn ON the disc.
+            if a_pap >= ALPHA_FLOOR:
+                rows[y].append((y << 20) | (x << 8) | a_pap)
+                x += 1
+                continue
+            if a_ink < ALPHA_FLOOR:
+                x += 1
+                continue
+            # Ink. Is this the start of a fully-opaque run?
+            if a_ink >= 250:
+                x1 = x
+                while x1 + 1 < w:
+                    j = y * w + x1 + 1
+                    if pp[j] >= ALPHA_FLOOR or ip[j] < 250:
+                        break
+                    x1 += 1
+                if x1 - x >= 3:          # a run worth encoding
+                    rows[y].append((1 << 31) | (y << 20) | (x << 8) | 0x00)
+                    rows[y].append(x1 & 0xFFF)
+                    x = x1 + 1
+                    continue
+            rows[y].append((1 << 31) | (y << 20) | (x << 8) | a_ink)
+            x += 1
 
     entries, index = [], []
     for y in range(h):
