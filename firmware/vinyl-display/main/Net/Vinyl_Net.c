@@ -482,7 +482,66 @@ void Vinyl_Net_Init(void)
 
     ESP_ERROR_CHECK(esp_netif_init());
     ESP_ERROR_CHECK(esp_event_loop_create_default());
-    esp_netif_create_default_wifi_sta();
+    esp_netif_t *sta_netif = esp_netif_create_default_wifi_sta();
+
+    /* Static IP, if configured: stop the DHCP client BEFORE the interface
+     * comes up and set the address directly.
+     *
+     * This is worth ~1.2 s of startup, measured on hardware rather than
+     * assumed. The boot trace showed association completing at 1.83 s and the
+     * DHCP lease not landing until 3.0-4.0 s, so the exchange - DISCOVER,
+     * OFFER, REQUEST, ACK, each with its own timeout and retry - was the
+     * single largest block of firmware-side startup left after the earlier
+     * work. Everything downstream of it (mDNS answering, the WS server
+     * accepting, the helper's first metadata) waits on GOT_IP.
+     *
+     * The order matters: esp_netif_dhcpc_stop must happen while the interface
+     * is still down. Called after esp_wifi_start it races the client, which
+     * has already sent a DISCOVER, and the address gets overwritten by the
+     * lease when it arrives.
+     *
+     * ESP_ERR_ESP_NETIF_DHCP_ALREADY_STOPPED is not an error here - it just
+     * means the client had not started yet, which is exactly what we want. */
+#if CONFIG_VINYL_STATIC_IP
+    {
+        esp_err_t derr = esp_netif_dhcpc_stop(sta_netif);
+        if (derr != ESP_OK && derr != ESP_ERR_ESP_NETIF_DHCP_ALREADY_STOPPED) {
+            ESP_LOGW(NET_TAG, "dhcpc_stop: %s", esp_err_to_name(derr));
+        }
+
+        esp_netif_ip_info_t ip = {0};
+        ip.ip.addr      = esp_ip4addr_aton(CONFIG_VINYL_IP_ADDR);
+        ip.gw.addr      = esp_ip4addr_aton(CONFIG_VINYL_IP_GATEWAY);
+        ip.netmask.addr = esp_ip4addr_aton(CONFIG_VINYL_IP_NETMASK);
+
+        /* A malformed address here would leave the interface with 0.0.0.0 and
+         * no obvious explanation, so fail loudly and fall back to DHCP rather
+         * than booting into a display that silently never connects. */
+        if (ip.ip.addr == 0 || ip.netmask.addr == 0) {
+            ESP_LOGE(NET_TAG, "bad static IP config (%s/%s) - using DHCP",
+                     CONFIG_VINYL_IP_ADDR, CONFIG_VINYL_IP_NETMASK);
+            esp_netif_dhcpc_start(sta_netif);
+        } else if (esp_netif_set_ip_info(sta_netif, &ip) != ESP_OK) {
+            ESP_LOGE(NET_TAG, "set_ip_info failed - using DHCP");
+            esp_netif_dhcpc_start(sta_netif);
+        } else {
+            /* DNS is not needed by the display itself (the iTunes lookup runs
+             * on the PC), but an unset resolver is a trap for any later
+             * outbound request, so set it while we are here. */
+            esp_netif_dns_info_t dns = {0};
+            dns.ip.type = ESP_IPADDR_TYPE_V4;
+            dns.ip.u_addr.ip4.addr = esp_ip4addr_aton(CONFIG_VINYL_IP_DNS);
+            if (dns.ip.u_addr.ip4.addr) {
+                esp_netif_set_dns_info(sta_netif, ESP_NETIF_DNS_MAIN, &dns);
+            }
+            ESP_LOGI(NET_TAG, "static IP %s gw %s mask %s (DHCP skipped)",
+                     CONFIG_VINYL_IP_ADDR, CONFIG_VINYL_IP_GATEWAY,
+                     CONFIG_VINYL_IP_NETMASK);
+        }
+    }
+#else
+    (void)sta_netif;
+#endif
 
     wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
     ESP_ERROR_CHECK(esp_wifi_init(&cfg));

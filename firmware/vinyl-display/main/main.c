@@ -30,6 +30,14 @@ uint32_t vinyl_fps_x10, vinyl_frame_us, vinyl_worst_us, vinyl_stats_seq;
 /* Worst full loop iteration, and what the draw and the sleep were on that same
  * iteration. iter - draw - slept = time the task was NOT SCHEDULED. */
 uint32_t vinyl_iter_max, vinyl_iter_draw, vinyl_iter_slept;
+/* Frame PERIOD spread over the report window, in us.
+ *
+ * Distinct from vinyl_frame_us, which is DRAW time. Smooth rotation depends on
+ * the period being constant, not on the draw being fast: the angle advances off
+ * the wall clock, so an uneven period means an uneven angular step even at a
+ * perfectly good average frame rate. min/max is what shows that directly - a
+ * healthy paced loop has them within a millisecond or two of each other. */
+uint32_t vinyl_period_min, vinyl_period_max;
 static uint32_t draw_us_prev, slept_us_prev;
 
 void Driver_Loop(void *parameter)
@@ -192,6 +200,35 @@ static void Vinyl_SelfTest(lv_timer_t *t)
  * cannot see past it on a slowly turning disc. */
 #define FRAME_BUDGET_US   20000
 
+/* Floor on the frame PERIOD, used when the draw overruns the budget.
+ *
+ * This is the rotation-stutter fix, and the reasoning is worth keeping because
+ * the symptom does not point at the cause.
+ *
+ * Measured on hardware with the helper disconnected: the draw costs 27-31 ms
+ * against a 20 ms budget, so (FRAME_BUDGET_US - frame_us) is negative on every
+ * single frame and the sleep clamps to the 4 ms minimum. The frame PERIOD is
+ * therefore draw + 4 ms, and it inherits every millisecond of variance the draw
+ * has - `push` alone swung 7.2-9.9 ms between report windows.
+ *
+ * The angle comes off the wall clock, so a variable period does not change the
+ * spin RATE - but it does change how far the disc moves between two frames.
+ * Consecutive steps of 27, 31, 28, 31 ms are a 15% swing in angular step, and
+ * on a slowly-turning high-contrast edge that reads exactly as judder. This is
+ * why "the rotation stutters" survived every fix aimed at the average frame
+ * time: the average was never the problem.
+ *
+ * Pacing to an absolute deadline that is a MULTIPLE of the tick makes the
+ * period constant instead. 32 ms (31.25 FPS) is the smallest multiple of the
+ * 1 ms tick that clears the measured worst frame with margin, so the deadline
+ * is met every time and the step between frames is identical.
+ *
+ * Cost is ~1 FPS at the current draw time and nothing at all once the draw is
+ * faster. That is the right trade: a steady 31 FPS looks materially smoother
+ * than a 28-31 FPS sawtooth, because smooth motion is about the CONSISTENCY of
+ * the step, not its size. */
+#define FRAME_PERIOD_MIN_US  32000
+
 /* Prints render telemetry from core 0.
  *
  * The render task publishes numbers into globals and bumps a sequence counter;
@@ -215,6 +252,17 @@ static void Vinyl_StatsReport(lv_timer_t *t)
      * budget. Even so this is USB-CDC and it blocks; it runs on core 0 so it
      * cannot stall the renderer directly, but a burst of console output can
      * still delay LVGL enough to matter. */
+    /* Period spread is reported unconditionally at a low rate, because it is
+     * the number that says whether the rotation is SMOOTH - and a loop can be
+     * perfectly smooth while still tripping the "missed budget" test below. */
+    static uint32_t spread_seq;
+    if (++spread_seq >= 6) {
+        spread_seq = 0;
+        ESP_LOGI(MAIN_TAG, "period %u-%u us (spread %u)",
+                 (unsigned)vinyl_period_min, (unsigned)vinyl_period_max,
+                 (unsigned)(vinyl_period_max - vinyl_period_min));
+    }
+
     if (vinyl_fps_x10 < 350 || vinyl_worst_us > 40000) {
         ESP_LOGW(MAIN_TAG,
                  "record: %.1f FPS, %u us/frame (scrim %u, rotate %u, push %u"
@@ -263,6 +311,9 @@ static void Vinyl_Render_Task(void *arg)
                 vinyl_iter_draw  = draw_us_prev;
                 vinyl_iter_slept = slept_us_prev;
             }
+            if (iter_us > vinyl_period_max) vinyl_period_max = iter_us;
+            if (iter_us < vinyl_period_min || vinyl_period_min == 0)
+                vinyl_period_min = iter_us;
         }
         prev_iter_us = now_us;
 
@@ -306,6 +357,8 @@ static void Vinyl_Render_Task(void *arg)
             draw_us_total = 0;
             worst_us = 0;
             vinyl_iter_max = 0;   /* same window as worst_us, so they compare */
+            vinyl_period_min = 0;
+            vinyl_period_max = 0;
             report_us = now_us;
         }
 
@@ -359,9 +412,38 @@ static void Vinyl_Render_Task(void *arg)
          * milliseconds instead of seconds. The spin is time-based (the angle
          * comes off esp_timer), so a slightly lower frame rate does not slow
          * the record down - it only makes the motion very slightly coarser. */
-        const int64_t frame_us = esp_timer_get_time() - now_us;
-        int32_t sleep_ms = (int32_t)((FRAME_BUDGET_US - frame_us) / 1000);
-        if (sleep_ms < 4) sleep_ms = 4;
+        /* Absolute-deadline pacing. See FRAME_PERIOD_MIN_US.
+         *
+         * `deadline` advances by a FIXED period rather than being recomputed
+         * from "now" each frame, so a frame that runs long is absorbed by the
+         * next one instead of shifting every subsequent frame - which is what
+         * makes the angular step between frames constant.
+         *
+         * The 4 ms minimum yield is preserved exactly as before: it is the
+         * album-art transfer fix (the HTTP server task shares this core and
+         * this priority, and starving it turned a 40 KB cover into a
+         * multi-second transfer). Pacing must never reduce the yield below it,
+         * so the deadline is pushed out if honouring it would. */
+        static int64_t deadline;
+        const int64_t frame_end = esp_timer_get_time();
+        const int64_t frame_us = frame_end - now_us;
+
+        int64_t target = (frame_us < FRAME_BUDGET_US)
+                       ? now_us + FRAME_BUDGET_US
+                       : now_us + FRAME_PERIOD_MIN_US;
+
+        /* Re-anchor if we have fallen more than a whole period behind (a track
+         * change's decode, or a long pre-emption). Without this the loop would
+         * chase an unreachable deadline and free-run at zero sleep until it
+         * caught up, which is the jitter this exists to remove. */
+        if (deadline < frame_end || deadline > target + FRAME_PERIOD_MIN_US) {
+            deadline = target;
+        } else {
+            deadline += FRAME_PERIOD_MIN_US;
+        }
+
+        int32_t sleep_ms = (int32_t)((deadline - frame_end) / 1000);
+        if (sleep_ms < 4) sleep_ms = 4;      /* network yield floor, unchanged */
         slept_us_prev = (uint32_t)sleep_ms * 1000u;
         vTaskDelay(pdMS_TO_TICKS(sleep_ms));
     }

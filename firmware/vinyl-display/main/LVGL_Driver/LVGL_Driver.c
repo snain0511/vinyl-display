@@ -111,16 +111,66 @@ void example_touchpad_read( lv_indev_drv_t * drv, lv_indev_data_t * data )
 {
   /* Real touchscreen first. The stock Waveshare demo had no GT911 driver at
    * all — this callback only ever saw fake points injected by the button. */
+  static uint16_t last_x, last_y;
+  /* Starts at the debounce limit so the FIRST poll after boot reports REL.
+   *
+   * At 0 the debounce treats power-on as "a touch that just missed a sample"
+   * and synthesises a press at (0,0) followed by a release - which reaches the
+   * gesture handler as a real event and logged `gesture: dx=0 dy=0` on every
+   * boot. Harmless as a tap, but it would dismiss the metadata overlay the
+   * instant it appeared, and it is exactly the kind of phantom input that is
+   * miserable to diagnose later. */
+  static uint8_t  miss = 2;      /* consecutive not-pressed reads */
+
   uint16_t tx, ty;
   if (Touch_Read(&tx, &ty)) {
+    last_x = tx;
+    last_y = ty;
+    miss = 0;
     data->point.x = tx;
     data->point.y = ty;
     data->state = LV_INDEV_STATE_PR;
     return;
   }
 
-  /* No touch. The demo's button-injected fake-touch path is gone along with
-   * Simulated_Gesture.c — the GT911 driver above is the real input now. */
+  /* ── Release debounce ──────────────────────────────────────────────────
+   *
+   * This is the swipe fix, and the failure it addresses is not obvious from
+   * the gesture code - which is correct - but from what feeds it.
+   *
+   * Touch_Read returns false for THREE different situations: the finger is
+   * genuinely up, the GT911 has no new coordinates ready yet (its status bit
+   * clears between conversions), and the I2C transaction failed. Only the
+   * first is a release. Reporting REL for the other two breaks a swipe in the
+   * worst possible way: LVGL delivers RELEASED mid-gesture, the handler
+   * measures dx from press to that instant - a few pixels - and discards it as
+   * a tap, then the finger's continued travel becomes a NEW press. A real
+   * 200 px swipe was being chopped into several sub-threshold fragments, so
+   * VINYL_SWIPE_MIN_PX was never met and no command was ever sent.
+   *
+   * The panel is polled every 30 ms (CONFIG_LV_INDEV_DEF_READ_PERIOD) and the
+   * GT911 samples faster than that, so a single miss during a real touch is
+   * common while three in a row is not. Requiring two consecutive misses
+   * costs 30 ms of latency on a genuine release - imperceptible, and well
+   * inside the gap before any next gesture - and makes a dropped sample
+   * invisible instead of gesture-breaking.
+   *
+   * The coordinate is HELD during the miss rather than zeroed. LVGL computes
+   * its own gesture state from the point it is given, and handing it (0,0)
+   * for one poll would register as a huge jump to the corner. */
+  if (miss < 2) {
+    miss++;
+    data->point.x = last_x;
+    data->point.y = last_y;
+    data->state = LV_INDEV_STATE_PR;
+    return;
+  }
+
+  /* Genuinely up. Keep reporting the last position: LVGL reads the point on
+   * the RELEASED event too, and that is exactly what the swipe handler
+   * measures its delta against. */
+  data->point.x = last_x;
+  data->point.y = last_y;
   data->state = LV_INDEV_STATE_REL;
 }
 void LVGL_Init(void)

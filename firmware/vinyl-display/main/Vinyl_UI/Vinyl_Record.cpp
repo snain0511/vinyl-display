@@ -689,6 +689,14 @@ void meta_tick()
 int16_t row_x0[VINYL_RECORD_D];
 int16_t row_x1[VINYL_RECORD_D];   /* inclusive */
 
+/* Coverage of the first and last pixel of each row, 0..255. See build_spans.
+ *
+ * Internal SRAM, and deliberately uint8_t: 960 bytes total against a budget
+ * where the art source already lost its place to a 7 KB shortfall. A uint16_t
+ * pair would double that for precision the RGB565 blend cannot represent. */
+uint8_t row_cov0[VINYL_RECORD_D];
+uint8_t row_cov1[VINYL_RECORD_D];
+
 /* Rotation only ever changes pixels inside the art's circle. The spindle is a
  * fixed disc at the centre that is redrawn identically every frame, so it is
  * composited once per frame but never needs its own push region. */
@@ -1352,6 +1360,8 @@ void build_spans()
         if (t <= 0.0f) {                 /* row lies outside the circle */
             row_x0[y] = 0;
             row_x1[y] = -1;
+            row_cov0[y] = 0;
+            row_cov1[y] = 0;
             continue;
         }
         const float half = sqrtf(t);
@@ -1361,6 +1371,57 @@ void build_spans()
         if (x1 > VINYL_RECORD_D - 1) x1 = VINYL_RECORD_D - 1;
         row_x0[y] = (int16_t)x0;
         row_x1[y] = (int16_t)x1;
+
+        /* ── Edge coverage for the two boundary pixels of this row ──────────
+         *
+         * This is the disc-rim antialiasing, and it addresses a real defect:
+         * the span above is an integer cutoff, so the outermost pixel of every
+         * row was drawn at FULL opacity regardless of how little of it the
+         * circle actually covers. On a 480 px circle that leaves a visibly
+         * ragged staircase around the circumference, and it is worst near 3
+         * and 9 o'clock where consecutive rows have the same x1 and the edge
+         * runs almost vertically.
+         *
+         * It reads as a rotation artifact even though it is completely static,
+         * which is why it survived so long: the eye attributes the jaggedness
+         * to the spinning artwork underneath rather than to the mask over it.
+         *
+         * Coverage is the fractional part of the exact circle intersection -
+         * how much of that boundary pixel lies inside the disc. Computed once
+         * here rather than per frame, because the disc does not change shape;
+         * this is the same trick the ring and the spindle already use.
+         *
+         * 16x vertical supersampling, matching draw_spindle_row's approach: a
+         * single sample at the row centre is exact only where the edge is
+         * vertical, and near the top and bottom of the disc - where the edge
+         * is nearly horizontal - it is badly wrong. Sampling the pixel's full
+         * height and averaging gets both regimes right for the cost of a loop
+         * that runs once at init. */
+        const float ytop = (float)y;
+        int cov0 = 0, cov1 = 0;
+        for (int s = 0; s < 16; s++) {
+            const float sy = ytop + (s + 0.5f) / 16.0f;
+            const float sdy = sy - r;
+            const float st = r * r - sdy * sdy;
+            if (st <= 0.0f) continue;
+            const float sh = sqrtf(st);
+            const float left  = r - sh;      /* exact left edge on this line  */
+            const float right = r + sh;      /* exact right edge              */
+
+            /* Fraction of the boundary PIXEL covered on this sub-line. The
+             * pixel spans [x0, x0+1); the disc starts at `left`, so coverage
+             * is how much of that pixel is to the right of `left`. */
+            float c0 = (float)(x0 + 1) - left;
+            if (c0 > 1.0f) c0 = 1.0f;
+            if (c0 < 0.0f) c0 = 0.0f;
+            float c1 = right - (float)x1;
+            if (c1 > 1.0f) c1 = 1.0f;
+            if (c1 < 0.0f) c1 = 0.0f;
+            cov0 += (int)(c0 * 255.0f + 0.5f);
+            cov1 += (int)(c1 * 255.0f + 0.5f);
+        }
+        row_cov0[y] = (uint8_t)(cov0 / 16);
+        row_cov1[y] = (uint8_t)(cov1 / 16);
     }
 }
 
@@ -2159,14 +2220,30 @@ static void xfade_step()
 
     /* Sliced: only SLICE rows per frame.
      *
-     * The whole source is 320x320 in PSRAM, so mixing all of it every frame is
-     * a 200 KB read-modify-write competing with the rotation for the same bus.
+     * The whole source is 384x384 in PSRAM, so mixing all of it every frame is
+     * a 300 KB read-modify-write competing with the rotation for the same bus.
      * Advancing a band at a time bounds the per-frame cost; the band cycles
      * through the image so the entire source is refreshed every few frames, and
      * because the mix is computed from the originals against wall-clock `t`, a
      * row that is updated late simply jumps to the correct value for that
-     * instant - it does not fall behind. */
-    constexpr int SLICE = 64;
+     * instant - it does not fall behind.
+     *
+     * SLICE IS SIZED FROM THE FRAME RATE, and getting it wrong is visible.
+     *
+     * At 64 rows a full pass takes 384/64 = 6 frames. The fade is 420 ms and
+     * the loop now runs a paced 32 ms/frame, so the whole dissolve is only ~13
+     * frames - about two passes. Each row therefore held a value up to 192 ms
+     * stale, and because neighbouring rows were updated in different passes the
+     * dissolve appeared as SIX HORIZONTAL BANDS stepping across the cover
+     * rather than as one image fading. That is the "song change animation looks
+     * wrong" symptom, and it is a sampling artifact, not a blending one.
+     *
+     * 128 rows gives 3 frames per pass and ~4 passes across the fade, so the
+     * banding falls below the threshold where the eye separates it into
+     * discrete steps. The per-frame cost roughly doubles - measured at ~2 ms on
+     * the frames it runs, against a 32 ms period - and it only runs during the
+     * 420 ms after a track change, so the steady state is unaffected. */
+    constexpr int SLICE = 128;
     const int y0 = xfade_row;
     int y1 = y0 + SLICE;
     if (y1 > VINYL_RECORD_SRC_D) y1 = VINYL_RECORD_SRC_D;
@@ -2337,6 +2414,43 @@ extern "C" void Vinyl_Record_Draw(float angle_deg)
                                    (float)VINYL_RECORD_D / VINYL_RECORD_SRC_D,
                                    TFT_BLACK);
 #endif
+
+        /* ── Rim antialiasing ──────────────────────────────────────────────
+         *
+         * Feather the two boundary pixels of each row by their precomputed
+         * coverage. See build_spans for why they need it: the span table is an
+         * integer cutoff, so without this every row's outermost pixel is fully
+         * opaque however little of it the circle covers, and the circumference
+         * is a visible staircase.
+         *
+         * Done HERE, immediately after the rotation and before the scrim, text
+         * and ring: those all draw inside the disc and must not have their own
+         * edges eaten by a second pass of this. The ring in particular already
+         * antialiases itself by coverage at the rim, and blending it twice
+         * would thin it.
+         *
+         * Blend toward black rather than modulating an alpha channel - the
+         * band is opaque RGB565 and black is what surrounds the disc, so this
+         * is exactly the composite that a real alpha edge would produce.
+         *
+         * Two pixels per row, ~480 rows: under a thousand blends per frame
+         * against the ~230,000 the rotation already does. It measured inside
+         * the noise floor of the rotate stage. */
+        for (int y = first; y <= last; y++) {
+            const int x0 = row_x0[y], x1 = row_x1[y];
+            if (x1 < x0) continue;
+            uint16_t *dst = band + (size_t)(y - by) * VINYL_RECORD_D;
+
+            const uint32_t c0 = row_cov0[y];
+            if (c0 < 255) dst[x0] = blend565(dst[x0], 0x0000, 255 - c0);
+            /* Guard x1 == x0: a single-pixel row would otherwise be blended
+             * twice and come out darker than either neighbour, which shows as
+             * a dark speck at the very top and bottom of the disc. */
+            if (x1 != x0) {
+                const uint32_t c1 = row_cov1[y];
+                if (c1 < 255) dst[x1] = blend565(dst[x1], 0x0000, 255 - c1);
+            }
+        }
 
         const int64_t t_rot = esp_timer_get_time();
 

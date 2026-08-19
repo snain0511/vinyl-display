@@ -34,9 +34,18 @@
  * this architecture exists to prevent. No framebuffer of its own, and no
  * allocation after init.
  *
- * COLOUR: the source fills are pure white, which is why only coverage is
- * stored. It is tinted here to a warm amber - the colour of a lit VU meter -
- * so the intro belongs to this UI rather than to the stock asset. */
+ * COLOUR: exactly as authored. Every fill in the source is pure white or pure
+ * black (verified: 8 white, 1 black), which is why only coverage is stored -
+ * the mask IS the image. Coverage is therefore painted WHITE over the black
+ * field, and the black centre disc is simply the field showing through where
+ * the mask has no coverage.
+ *
+ * An earlier revision tinted this amber, on the theory that a warm VU-meter
+ * colour would make the intro feel like part of this UI rather than a stock
+ * asset. On the panel it read as a muddy yellow: RGB565 green has 6 bits to
+ * red and blue's 5, so an amber that looks right as three floats lands green-
+ * heavy once quantised, and it was being applied to the record's rings as well
+ * as the note. The asset was designed white-on-black; render it that way. */
 
 static const char *BOOT_TAG = "VinylBoot";
 
@@ -44,10 +53,11 @@ static const char *BOOT_TAG = "VinylBoot";
  * step across. */
 #define BOOT_BG_565     0x0821
 
-/* Amber, RGB565. r=31 g=42 b=8 -> warm without being orange. */
+/* White, RGB565 full-scale per channel. The source artwork's fills are white;
+ * this is not a styling choice to revisit but a faithful reproduction of it. */
 #define BOOT_FG_R       31
-#define BOOT_FG_G       42
-#define BOOT_FG_B       8
+#define BOOT_FG_G       63
+#define BOOT_FG_B       31
 
 static vinyl_boot_state_t state = VINYL_BOOT_INTRO;
 static int64_t  state_since_us;
@@ -101,13 +111,13 @@ static inline uint16_t pack565(uint32_t r, uint32_t g, uint32_t b)
     return (uint16_t)((r << 11) | (g << 5) | b);
 }
 
-/* Blend `a` (0..256) of amber over an existing pixel, per channel.
+/* Blend `a` (0..256) of the foreground colour over an existing pixel.
  *
  * Per-channel, never on the packed word. The packed lerp
  * ((s - d) * a >> 8) + d underflows across channel boundaries when a channel
  * of src is darker than dst - that bug rendered near-white text magenta once
  * already (see blend565 in Vinyl_Record.cpp). Not repeating it here. */
-static inline uint16_t blend_amber(uint16_t dst, uint32_t a)
+static inline uint16_t blend_fg(uint16_t dst, uint32_t a)
 {
     if (a == 0) return dst;
     if (a >= 256) return pack565(BOOT_FG_R, BOOT_FG_G, BOOT_FG_B);
@@ -384,7 +394,7 @@ void Vinyl_Boot_DrawBand(uint16_t *band, int by, int rows)
                 const uint32_t a = ((e & 0xFF) * (uint32_t)layer) >> 8;
                 if (a == 0) continue;
                 uint16_t *px = band + (size_t)r * VINYL_RECORD_D + x;
-                *px = blend_amber(*px, a);
+                *px = blend_fg(*px, a);
             }
         }
     }
@@ -410,7 +420,7 @@ void Vinyl_Boot_DrawBand(uint16_t *band, int by, int rows)
             const uint32_t a = ((e & 0xFF) * (uint32_t)layer) >> 8;
             if (a == 0) continue;
             uint16_t *px = band + (size_t)r * VINYL_RECORD_D + x;
-            *px = blend_amber(*px, a);
+            *px = blend_fg(*px, a);
         }
     }
 }

@@ -441,6 +441,13 @@ static void screen_event_cb(lv_event_t *e)
      * does not register as a skip. On a circular panel there is no edge to
      * brace a finger against, and shallow diagonals were the common accidental
      * trigger. */
+    /* Gesture telemetry. Cheap, on core 0, and only on a release - this is the
+     * only way to tell "the gesture never reached the handler" (a touch/indev
+     * problem) from "it arrived but missed the threshold" (a tuning problem),
+     * and those need completely different fixes. */
+    ESP_LOGI(VINYL_TAG, "gesture: dx=%d dy=%d (min %d)",
+             (int)dx, (int)dy, VINYL_SWIPE_MIN_PX);
+
     if (adx > VINYL_SWIPE_MIN_PX && adx > ady * 2) {
         if (cmd_cb) cmd_cb(dx > 0 ? VINYL_CMD_NEXT : VINYL_CMD_PREV);
         return;

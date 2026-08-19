@@ -8,6 +8,51 @@ menu "Vinyl Display"
     config VINYL_WIFI_PASSWORD
         string "WiFi password"
         default ""
+
+    config VINYL_STATIC_IP
+        bool "Use a static IP instead of DHCP"
+        default y
+        help
+            Skip the DHCP exchange and configure the address directly.
+
+            This is a startup-latency change, and it was measured rather than
+            assumed. On this network DHCP takes 1.15-1.25 s of the ~4 s from
+            power-on to a usable socket - association completes at ~1.8 s and
+            the lease does not arrive until ~3.0-4.0 s. That single wait is
+            the largest remaining block of firmware-side startup time.
+
+            It also removes a source of instability that has cost this project
+            real debugging time: the display's lease has moved across sessions
+            (.130, .124, .106, .86), and every move silently invalidated a
+            helper that had cached the old address.
+
+            The address below must be OUTSIDE the router's DHCP pool, or the
+            router can hand the same address to another device and both will
+            drop off the network intermittently.
+
+    config VINYL_IP_ADDR
+        string "Static IP address"
+        depends on VINYL_STATIC_IP
+        default "192.168.1.86"
+
+    config VINYL_IP_GATEWAY
+        string "Gateway"
+        depends on VINYL_STATIC_IP
+        default "192.168.1.1"
+
+    config VINYL_IP_NETMASK
+        string "Netmask"
+        depends on VINYL_STATIC_IP
+        default "255.255.255.0"
+
+    config VINYL_IP_DNS
+        string "DNS server"
+        depends on VINYL_STATIC_IP
+        default "192.168.1.1"
+        help
+            Used for the iTunes cover lookup only, which runs on the PC helper
+            rather than here - the display itself makes no outbound requests.
+            Set it anyway so a future firmware fetch does not silently fail.
 endmenu
 
 menu "Example Configuration"
