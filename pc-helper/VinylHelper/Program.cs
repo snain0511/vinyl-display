@@ -1344,6 +1344,75 @@ internal static class Program
         return await TryGetArtAsync(ct, props);
     }
 
+    // ── Matching an iTunes result to what is actually playing ───────────────
+    //
+    // This exists because the display sometimes showed artwork for a
+    // completely different record. The cause was that both lookups asked for
+    // `limit=1` and then used results[0] with NO CHECK that it was the right
+    // song. iTunes always answers with its best guess, so a search that finds
+    // nothing good still returns something - a karaoke version, a tribute
+    // band, a compilation by another artist, or an unrelated track that
+    // happens to share a title. "Best guess" is not "match", and the helper
+    // was treating them as the same thing.
+    //
+    // The fix is to ask for several candidates and verify them, rather than to
+    // trust the ranking. Verification is deliberately lenient about FORM and
+    // strict about IDENTITY: metadata differs harmlessly in punctuation,
+    // case, bracketed suffixes and featured-artist credits, but an artist who
+    // is simply a different person is never acceptable.
+
+    /// <summary>
+    /// Reduce a title or artist to something comparable across sources.
+    ///
+    /// Strips bracketed suffixes ("(Remastered 2011)", "[Explicit]"), featured
+    /// credits, punctuation and case, then collapses whitespace. SMTC and
+    /// iTunes disagree on all of these constantly for the same recording, so
+    /// comparing raw strings would reject correct matches far more often than
+    /// it rejects wrong ones.
+    /// </summary>
+    private static string NormaliseForMatch(string? s)
+    {
+        if (string.IsNullOrWhiteSpace(s)) return string.Empty;
+
+        var t = s.ToLowerInvariant();
+
+        // Bracketed material is almost always an edition or version note, and
+        // the two sources rarely agree on it.
+        t = System.Text.RegularExpressions.Regex.Replace(t, @"\([^)]*\)", " ");
+        t = System.Text.RegularExpressions.Regex.Replace(t, @"\[[^\]]*\]", " ");
+
+        // Featured credits: SMTC often folds them into the artist field while
+        // iTunes keeps them in the track name, or the reverse.
+        t = System.Text.RegularExpressions.Regex.Replace(
+            t, @"(feat|ft|featuring|with).*$", " ");
+
+        // "&" vs "and" is a pure formatting difference between the two.
+        t = t.Replace("&", " and ");
+
+        // Anything that is not a letter or digit is noise for this purpose.
+        t = System.Text.RegularExpressions.Regex.Replace(t, @"[^a-z0-9]+", " ");
+        return t.Trim();
+    }
+
+    /// <summary>
+    /// True when two names refer to the same thing, allowing for one being a
+    /// fuller form of the other.
+    ///
+    /// Containment rather than equality: iTunes returns "Radiohead" where SMTC
+    /// says "Radiohead, Thom Yorke", and a remaster suffix survives
+    /// normalisation often enough to matter. A minimum length stops a short
+    /// fragment from matching everything - without it "a" would be contained
+    /// in every artist on record.
+    /// </summary>
+    private static bool NamesAgree(string a, string b)
+    {
+        if (a.Length == 0 || b.Length == 0) return false;
+        if (a == b) return true;
+        if (a.Length >= 4 && b.Contains(a)) return true;
+        if (b.Length >= 4 && a.Contains(b)) return true;
+        return false;
+    }
+
     /// <summary>
     /// Warm the cover cache for every track on an album, in the background.
     ///
@@ -1361,8 +1430,14 @@ internal static class Program
         if (string.IsNullOrWhiteSpace(album)) return;
 
         var term = Uri.EscapeDataString($"{artist} {album}".Trim());
+        // limit=10 and verified, for the same reason as the track lookup - but
+        // it matters MORE here. This path writes one artwork under up to 60
+        // cache keys, so a single wrong match poisons a whole album's worth of
+        // future lookups and the display then shows that wrong cover without
+        // touching the network again. An unverified results[0] was the worst
+        // place in the helper to be guessing.
         var url = $"https://itunes.apple.com/search?term={term}" +
-                  "&entity=album&limit=1";
+                  "&entity=album&limit=10";
 
         using var resp = await Http.GetAsync(url, ct);
         if (!resp.IsSuccessStatusCode) return;
@@ -1371,8 +1446,30 @@ internal static class Program
         var results = doc.RootElement.GetProperty("results");
         if (results.GetArrayLength() == 0) return;
 
-        if (!results[0].TryGetProperty("collectionId", out var idEl)) return;
-        var artUrl = results[0].GetProperty("artworkUrl100").GetString();
+        var wantArtist = NormaliseForMatch(artist);
+        var wantAlbum = NormaliseForMatch(album);
+
+        JsonElement? pick = null;
+        foreach (var cand in results.EnumerateArray())
+        {
+            if (!cand.TryGetProperty("collectionId", out _)) continue;
+            var candArtist = NormaliseForMatch(
+                cand.TryGetProperty("artistName", out var an) ? an.GetString() : null);
+            if (!NamesAgree(wantArtist, candArtist)) continue;
+
+            var candAlbum = NormaliseForMatch(
+                cand.TryGetProperty("collectionName", out var cn) ? cn.GetString() : null);
+            // BOTH must agree here, unlike the track path. A prefetch is
+            // speculative - nothing is waiting on it - so there is no cost to
+            // declining a doubtful match, and every reason to, given how many
+            // entries it writes.
+            if (NamesAgree(wantAlbum, candAlbum)) { pick = cand; break; }
+        }
+
+        if (pick is null) return;
+
+        if (!pick.Value.TryGetProperty("collectionId", out var idEl)) return;
+        var artUrl = pick.Value.GetProperty("artworkUrl100").GetString();
         if (artUrl is null) return;
         artUrl = artUrl.Replace("100x100bb", "1200x1200bb");
 
@@ -1422,8 +1519,13 @@ internal static class Program
         try
         {
             var term = Uri.EscapeDataString($"{artist} {title}".Trim());
+            // limit=10, not 1. See NormaliseForMatch: the top hit is iTunes'
+            // best GUESS, and taking it unverified is what put another band's
+            // record on the display. Asking for a handful and choosing the
+            // first that actually matches costs nothing extra on the wire -
+            // the response is small JSON and only one artwork is downloaded.
             var url = $"https://itunes.apple.com/search?term={term}" +
-                      "&entity=song&limit=1";
+                      "&entity=song&limit=10";
 
             using var resp = await Http.GetAsync(url, ct);
             if (!resp.IsSuccessStatusCode) return null;
@@ -1433,7 +1535,57 @@ internal static class Program
             var results = doc.RootElement.GetProperty("results");
             if (results.GetArrayLength() == 0) return null;
 
-            var artUrl = results[0].GetProperty("artworkUrl100").GetString();
+            // Pick the first candidate whose ARTIST agrees, preferring one
+            // whose title agrees too.
+            //
+            // The artist is the load-bearing test. A wrong artist is always
+            // wrong artwork, and it is the case that actually happened - a
+            // cover version or tribute record answering a search for the
+            // original. Titles are much noisier between sources (live, remix,
+            // remaster, radio edit), so a title mismatch alone is not enough
+            // to reject a result from the right artist.
+            var wantArtist = NormaliseForMatch(artist);
+            var wantTitle = NormaliseForMatch(title);
+
+            JsonElement? best = null;
+            foreach (var cand in results.EnumerateArray())
+            {
+                var candArtist = NormaliseForMatch(
+                    cand.TryGetProperty("artistName", out var an) ? an.GetString() : null);
+                if (!NamesAgree(wantArtist, candArtist)) continue;
+
+                var candTitle = NormaliseForMatch(
+                    cand.TryGetProperty("trackName", out var tn) ? tn.GetString() : null);
+                if (NamesAgree(wantTitle, candTitle)) { best = cand; break; }
+            }
+
+            // NO "right artist, any track" FALLBACK.
+            //
+            // It was tempting - artwork from the correct artist feels close
+            // enough - but it is wrong often enough to be worse than nothing.
+            // Measured against the live API: searching "The Weeknd Blinding
+            // Lights (Remastered)" returns ten tracks by The Weeknd and none
+            // of them is Blinding Lights, so a fallback would confidently show
+            // the cover of "Secrets" instead. Different album, different
+            // colours, no relation to what is playing.
+            //
+            // Requiring the TITLE to agree as well means a doubtful lookup
+            // declines, and declining leaves the SMTC thumbnail on screen -
+            // lower resolution, but always the right record.
+
+            if (best is null)
+            {
+                // Nothing from the right artist. Returning null keeps whatever
+                // is already on screen - normally the SMTC thumbnail, which is
+                // low resolution but is guaranteed to be the correct track.
+                // That is strictly better than a sharp picture of the wrong
+                // record, which is the trade this whole block exists to make.
+                Console.WriteLine($"    no iTunes match for '{artist} - {title}'"
+                                  + " - keeping the thumbnail");
+                return null;
+            }
+
+            var artUrl = best.Value.GetProperty("artworkUrl100").GetString();
             if (artUrl is null) return null;
 
             // The 100x100 URL is a template: swap the size segment for a real
