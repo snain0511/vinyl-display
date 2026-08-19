@@ -49,15 +49,36 @@
 
 static const char *BOOT_TAG = "VinylBoot";
 
-/* 0x101012, the same near-black the disc uses, so the handoff has nothing to
- * step across. */
-#define BOOT_BG_565     0x0821
+/* ── The intro is WHITE-GROUND, dark-artwork ────────────────────────────────
+ *
+ * The Lottie's own composition has no background layer: it is white shapes on
+ * transparency, with one black fill for the label face. Rendered straight onto
+ * the panel that gives white artwork on black, because black is what the band
+ * loop memsets the frame to.
+ *
+ * The requested look is the other way round - a WHITE field with a BLACK record
+ * in the middle - which is also how the asset reads in any Lottie previewer,
+ * since those composite onto white paper by default. So the ground is filled
+ * white here and the artwork's coverage is painted in ink.
+ *
+ * This is a straight inversion, not a re-authoring: the exported masks are pure
+ * COVERAGE (see tools/lottie_to_c.py - it stores alpha only, precisely because
+ * every fill in the source is pure white or pure black), so which colour the
+ * coverage is painted in is a decision made here and nowhere else.
+ *
+ * Note the label centre comes out correct for free. The exporter skips the
+ * black backdrop group and the rings are drawn with an even-odd hole, so the
+ * centre of the disc simply has no coverage - and with a white ground it stays
+ * white, exactly as the source shows it. */
 
-/* White, RGB565 full-scale per channel. The source artwork's fills are white;
- * this is not a styling choice to revisit but a faithful reproduction of it. */
-#define BOOT_FG_R       31
-#define BOOT_FG_G       63
-#define BOOT_FG_B       31
+/* The ground: white. */
+#define BOOT_BG_565     0xFFFF
+
+/* The ink: the same near-black the disc uses (0x101012), so the handoff into
+ * the record has nothing to step across at the moment the two swap over. */
+#define BOOT_FG_R       2
+#define BOOT_FG_G       4
+#define BOOT_FG_B       2
 
 static vinyl_boot_state_t state = VINYL_BOOT_INTRO;
 static int64_t  state_since_us;
@@ -92,6 +113,13 @@ static uint32_t record_opa;          /* 0..256 */
  * Now the tick rotates the note once, buckets the result by destination row,
  * and the band does a bounded lookup. Every band of a frame necessarily sees
  * one consistent image. */
+/* Per-row extent of the inscribed disc, so the white ground stops at the
+ * circle rather than filling the square panel. Built once in Vinyl_Boot_Init.
+ * 1920 bytes of internal SRAM; see the note at the fill site for why this is
+ * not shared with the record's identical table. */
+static int16_t  ground_x0[VINYL_DISPLAY_D];
+static int16_t  ground_x1[VINYL_DISPLAY_D];
+
 static int32_t  frame_layer;             /* 0..256 global fade */
 static int32_t  frame_zoom;              /* 8.8 record scale */
 static uint32_t note_scat[VINYL_LOTTIE_NOTE_N];   /* (y<<20)|(x<<8)|alpha */
@@ -157,6 +185,23 @@ void Vinyl_Boot_Init(void)
     for (int i = 0; i < SIN_TAB_N; i++) {
         sin_tab[i] = (int16_t)lrintf(256.0f * sinf(
             2.0f * (float)M_PI * (float)i / (float)SIN_TAB_N));
+    }
+
+    /* Disc extent per row, matching the record's inscribed circle. */
+    {
+        const float r = VINYL_DISPLAY_D / 2.0f;
+        for (int y = 0; y < VINYL_DISPLAY_D; y++) {
+            const float dy = (y + 0.5f) - r;
+            const float t  = r * r - dy * dy;
+            if (t <= 0.0f) { ground_x0[y] = 0; ground_x1[y] = -1; continue; }
+            const float half = sqrtf(t);
+            int x0 = (int)(r - half);
+            int x1 = (int)(r + half) - 1;
+            if (x0 < 0) x0 = 0;
+            if (x1 > VINYL_DISPLAY_D - 1) x1 = VINYL_DISPLAY_D - 1;
+            ground_x0[y] = (int16_t)x0;
+            ground_x1[y] = (int16_t)x1;
+        }
     }
 
     state = VINYL_BOOT_INTRO;
@@ -364,6 +409,54 @@ void Vinyl_Boot_DrawBand(uint16_t *band, int by, int rows)
 
     const int c = VINYL_DISPLAY_D / 2;
     const int32_t layer = frame_layer;
+
+    /* ── The white ground ──────────────────────────────────────────────────
+     *
+     * This fill is what was missing, and its absence is why the intro showed
+     * white artwork on black instead of the intended black-on-white: the band
+     * loop memsets the frame to black before rotating the record into it, and
+     * nothing here ever painted over that. Only lit mask pixels were drawn, so
+     * the "background" was simply whatever the record left behind.
+     *
+     * Filled at `layer` opacity rather than unconditionally, so the ground
+     * fades up from black at power-on and fades back down across the handoff -
+     * the record then emerges from underneath the white rather than having it
+     * cut away. At layer == 256 this is a plain memset-equivalent run.
+     *
+     * Bounded by the DISC, not the panel: outside the inscribed circle the
+     * panel is black in every other state of this UI, and a white square with
+     * a disc-shaped hole in it would be the one screen that disagrees. */
+    {
+        const uint32_t a = (uint32_t)layer;
+        for (int r = 0; r < rows; r++) {
+            const int y = by + r;
+            if (y < 0 || y >= VINYL_DISPLAY_D) continue;
+            /* Own span table, not the record's.
+             *
+             * Vinyl_Record.cpp keeps row_x0/row_x1 in an anonymous namespace,
+             * and exporting them to share 960 bytes would couple two modules
+             * that currently only meet at one function call. This table is
+             * built once at init from the same radius, so it is the same
+             * geometry without the dependency. */
+            const int x0 = ground_x0[y], x1 = ground_x1[y];
+            if (x1 < x0) continue;
+            uint16_t *row = band + (size_t)r * VINYL_RECORD_D;
+            if (a >= 256) {
+                for (int x = x0; x <= x1; x++) row[x] = BOOT_BG_565;
+            } else {
+                /* Fading: mix the ground toward what the record already put
+                 * in the band, so the two cross over smoothly. */
+                for (int x = x0; x <= x1; x++) {
+                    const uint16_t d = row[x];
+                    const uint32_t inv = 256 - a;
+                    const uint32_t rr = (((d >> 11) & 0x1F) * inv + 31 * a) >> 8;
+                    const uint32_t gg = (((d >>  5) & 0x3F) * inv + 63 * a) >> 8;
+                    const uint32_t bb = (( d        & 0x1F) * inv + 31 * a) >> 8;
+                    row[x] = (uint16_t)((rr << 11) | (gg << 5) | bb);
+                }
+            }
+        }
+    }
 
     /* ── The record: static artwork, scaled ────────────────────────────────
      *

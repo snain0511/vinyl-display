@@ -106,7 +106,24 @@ extern "C" {
  * long, one step per rendered frame. Long enough to read as a transition,
  * short enough that the new track's art is fully there before the metadata
  * overlay has finished its 4 s dwell. */
-#define VINYL_ART_XFADE_MS  420
+/* 900 ms, raised from 420.
+ *
+ * 420 ms was chosen when the loop was believed to run near 50 FPS. It does not:
+ * the frame period is a paced 32 ms, so 420 ms is only THIRTEEN FRAMES, and the
+ * disc turns 3.8 degrees in that time. The dissolve was running correctly -
+ * verified on hardware by pushing three covers over the WebSocket and watching
+ * each decode and mix - but it was over before the eye could register it as a
+ * transition rather than a cut.
+ *
+ * At 900 ms it is ~28 frames, which is enough for the fade to read as motion.
+ * The ceiling is the metadata overlay: the reveal holds for 4 s
+ * (VINYL_META_HOLD_MS), and the artwork should be settled well before the name
+ * leaves the screen, so anything past ~1.2 s starts to feel disconnected from
+ * the track change that caused it.
+ *
+ * Cost is unchanged per frame - the mix is sliced (see xfade_step) so a longer
+ * fade is the same total work spread over more frames, not more work. */
+#define VINYL_ART_XFADE_MS  900
 
 /* Rows per render band. The disc is composited and pushed a band at a time so
  * the destination lives in internal SRAM instead of PSRAM — see the comment on
