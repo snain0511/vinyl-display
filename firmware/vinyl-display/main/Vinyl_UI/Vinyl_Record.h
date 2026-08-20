@@ -233,12 +233,36 @@ bool Vinyl_Record_SetArtJpeg(const uint8_t *jpeg, size_t len);
  * These match what the LVGL animations were configured with, so the motion is
  * unchanged — only the code that runs it has moved. The mockup's `.meta`
  * transition is .38s in; the dwell and fade-out come from Vinyl_UI.h's
- * VINYL_META_DWELL_MS / VINYL_META_FADE_MS and are repeated here so the render
+ * VINYL_META_DWELL_MS (the fade constants there are vestigial - nothing reads
+ * them any more) and are repeated here so the render
  * task does not have to include the UI header. Static asserts in
  * Vinyl_Record.cpp keep the two in step. */
-#define VINYL_META_IN_MS    380
+/* 650 in / 750 out, raised from 380 / 450.
+ *
+ * These were chosen against a believed ~50 FPS loop. The real frame period is
+ * 34-47 ms depending on rotation angle, so the reveal was running in about
+ * NINE FRAMES: the block jumped ~1.9 px per frame and the opacity moved ~28
+ * levels a step. That is the coarseness in the text popping up and dropping
+ * away, and it is a frame-count problem rather than an easing one - the
+ * curves were already correct.
+ *
+ * Motion reads as continuous from roughly 15-20 frames, and a rise looks
+ * smooth once the per-frame step is under about a pixel. At ~40 ms:
+ *
+ *     380 ms ->  9.5 frames, 1.89 px/step   (what it was)
+ *     650 ms -> 16.2 frames, 1.11 px/step   (in)
+ *     750 ms -> 18.8 frames, 0.96 px/step   (out)
+ *
+ * The exit is deliberately slower than the entrance. An entrance wants to
+ * feel prompt - it is announcing something - while an exit that lingers reads
+ * as the overlay receding rather than being taken away, which is the same
+ * reasoning that put smootherstep on the OUT curve.
+ *
+ * There is room for this: the dwell is 4 s, so in + hold + out is 5.4 s and
+ * the artwork crossfade (900 ms) still finishes well inside it. */
+#define VINYL_META_IN_MS    650
 #define VINYL_META_HOLD_MS  4000
-#define VINYL_META_OUT_MS   450
+#define VINYL_META_OUT_MS   750
 
 /* How far the block rises as it appears, in panel rows. */
 #define VINYL_META_RISE_PX  18
@@ -276,6 +300,11 @@ void Vinyl_Record_ShowMeta(bool shown);
 /* True while any part of the reveal is on screen — fading in, holding, or
  * fading out. The UI uses this to decide whether a tap dismisses or reveals. */
 bool Vinyl_Record_MetaVisible(void);
+
+/* True only while the reveal is IN MOTION - fading in or out, not during the
+ * static dwell. The render loop pays for extra frames while this is set, so it
+ * deliberately excludes the 4 s hold where nothing changes. */
+bool Vinyl_Record_MetaAnimating(void);
 
 /* Progress ring, drawn by the record for the same single-ownership reason as
  * the text. As an LVGL arc it had the identical race and only looked correct

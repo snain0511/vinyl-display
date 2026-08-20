@@ -3231,6 +3231,17 @@ extern "C" bool Vinyl_Record_MetaVisible(void)
     return meta_phase != META_OFF;
 }
 
+extern "C" bool Vinyl_Record_MetaAnimating(void)
+{
+    /* IN and OUT only - HOLD is a static 4 second dwell during which nothing
+     * moves, so pacing it faster would burn frames for no visible benefit.
+     *
+     * The render loop uses this to drop its frame-period floor while the
+     * overlay is actually in motion. See FRAME_PERIOD_MIN_US in main.c for why
+     * that floor exists and why suspending it here is safe. */
+    return meta_phase == META_IN || meta_phase == META_OUT;
+}
+
 /* Every position update, with enough context to reconstruct what happened.
  *
  * The panel overlay says WHAT the ring is showing; this says WHY. Each line

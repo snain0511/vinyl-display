@@ -511,18 +511,46 @@ static void Vinyl_Render_Task(void *arg)
         const int64_t frame_end = esp_timer_get_time();
         const int64_t frame_us = frame_end - now_us;
 
+        /* Suspend the floor while the metadata reveal is in motion.
+         *
+         * The floor exists to keep the ANGULAR STEP constant, because the
+         * rotation angle advances off the wall clock and an uneven period is
+         * what reads as judder. That argument depends on there being sustained
+         * motion to judge - and during a reveal there is not: the disc turns
+         * 9 deg/s, so the 380 ms rise covers 3.4 degrees and the 450 ms fade
+         * covers 4.0. Judder across four degrees is not perceptible.
+         *
+         * The text, meanwhile, is the thing being watched, and at a 44 ms
+         * period the whole rise is 8.6 frames - the block jumps 2.1 px at a
+         * time and the opacity moves 30 levels a step. That is the coarseness
+         * being complained about, and it is a frame-count problem, not an
+         * easing one.
+         *
+         * So for the ~0.8 s the overlay is moving, run as fast as the draw
+         * allows and let the period vary. The trade is deliberately the
+         * reverse of the steady state: there, constant period beats frame
+         * rate; here, frame rate beats constant period, because what the eye
+         * is tracking has changed.
+         *
+         * HOLD is excluded - nothing moves during the 4 s dwell, so extra
+         * frames there would be pure waste. */
+        const bool meta_moving = Vinyl_Record_MetaAnimating();
+
         int64_t target = (frame_us < FRAME_BUDGET_US)
                        ? now_us + FRAME_BUDGET_US
-                       : now_us + FRAME_PERIOD_MIN_US;
+                       : now_us + (meta_moving ? (int64_t)FRAME_BUDGET_US
+                                               : (int64_t)FRAME_PERIOD_MIN_US);
 
         /* Re-anchor if we have fallen more than a whole period behind (a track
          * change's decode, or a long pre-emption). Without this the loop would
          * chase an unreachable deadline and free-run at zero sleep until it
          * caught up, which is the jitter this exists to remove. */
-        if (deadline < frame_end || deadline > target + FRAME_PERIOD_MIN_US) {
+        const int64_t period = meta_moving ? (int64_t)FRAME_BUDGET_US
+                                           : (int64_t)FRAME_PERIOD_MIN_US;
+        if (deadline < frame_end || deadline > target + period) {
             deadline = target;
         } else {
-            deadline += FRAME_PERIOD_MIN_US;
+            deadline += period;
         }
 
         int32_t sleep_ms = (int32_t)((deadline - frame_end) / 1000);

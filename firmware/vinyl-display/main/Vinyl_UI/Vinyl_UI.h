@@ -70,6 +70,12 @@
 /* Metadata is hidden while playing and revealed on track change or tap, then
  * clears itself so the record stays uncluttered. */
 #define VINYL_META_DWELL_MS     4000
+/* VESTIGIAL - nothing reads this.
+ *
+ * The reveal moved into the render task (see Vinyl_Record.h), which owns its
+ * own VINYL_META_IN_MS / _OUT_MS. This was left behind at 450 while those were
+ * retuned to 650/750, so it is now actively misleading. Kept only because
+ * removing a public constant is a wider change than it looks; do not use it. */
 #define VINYL_META_FADE_MS      450
 
 /* Album art dissolves in when a track changes rather than cutting, and the
