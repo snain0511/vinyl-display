@@ -89,6 +89,16 @@ lgfx::LGFX_Sprite *src_sprite = nullptr;
  * money in this project (see INTERNAL_RESERVE) but it is well inside the
  * 107,807 B budget the 224 px source was chosen against: 228^2 * 2 = 103,968 B
  * still fits with ~3.8 KB to spare. */
+/* NOTE (2026-08-22 audit): the margin exists ONLY so a bilinear sampler can
+ * read its second tap without a bounds check, and every bilinear sampler in
+ * this file is now dead — the live path is pushRotateZoom (nearest) and the
+ * scanline compositor is compiled out. So this 3.6 KB of internal SRAM is
+ * currently buying nothing.
+ *
+ * Left in place deliberately. Removing it shrinks src_sprite, which moves the
+ * pivot and the art placement, and internal SRAM is not the binding constraint
+ * today (75 KB free, measured). Reclaim it only alongside a measured need, and
+ * re-verify the disc edge and centring on hardware when you do. */
 constexpr int SRC_MARGIN = 2;
 constexpr int SRC_STRIDE = VINYL_RECORD_SRC_D + 2 * SRC_MARGIN;
 
@@ -2973,6 +2983,23 @@ extern "C" void Vinyl_Record_Draw(float angle_deg)
 }
 
 /* ── Scanline compositor (no_fb mode) ───────────────────────────────────────
+ *
+ * NOT COMPILED INTO THE SHIPPING BUILD. VINYL_SCANLINE_MODE is 0 (ST7701S.h),
+ * so nothing below runs: Vinyl_Record_PrepareFrame, Vinyl_Record_BeginFrame and
+ * Vinyl_Record_FillBand have no callers, and the live renderer is
+ * Vinyl_Record_Draw. `git checkout pre-nofb` is the last state where this was
+ * the active path.
+ *
+ * Read this before borrowing anything from it. The sampler here is BILINEAR,
+ * and bilinear rotation has been measured and rejected four times — the source
+ * cannot fit in internal SRAM at a useful size. The confident comments in this
+ * block arguing that an earlier rejection "was WRONG" are arguing about the
+ * scanline experiment, not about the shipping renderer, and they predate the
+ * fourth measurement. Do not read them as a recommendation.
+ *
+ * Kept rather than deleted because the ISR constraints it documents were
+ * expensive to learn and are still true of anything that composites from an
+ * interrupt (see the isqrt32 note below on the FPU).
  *
  * The frame state is latched once per VSYNC and read by every band, so a frame
  * cannot shear between bands drawn at different angles. Plain globals rather
