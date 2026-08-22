@@ -980,6 +980,14 @@ constexpr uint16_t RING_SHADOW_BIT = 0x8000;
 inline int      rp_x(const RingPix &p)      { return p.x & 0x01FF; }
 inline uint32_t rp_cov(const RingPix &p)    { return (uint32_t)(p.x >> 9) << 1; }
 inline int32_t  rp_turn(const RingPix &p)   { return p.packed & 0x0FFF; }
+
+/* Fractional bits carried by ring_sweep_now() below the 1/4096 turn.
+ *
+ * 4 bits = sixteenths. That is finer than the eye resolves on a 240 px radius
+ * arc (one whole step is already ~0.37 px of arc there) and it is what turns
+ * the leading edge from a hard on/off test into a coverage ramp. */
+constexpr int RING_SUB_BITS = 4;
+constexpr int RING_SUB_ONE  = 1 << RING_SUB_BITS;
 inline bool     rp_shadow(const RingPix &p) { return (p.packed & RING_SHADOW_BIT) != 0; }
 
 inline RingPix rp_make(int x, uint32_t cov, int32_t turn, bool shadow)
@@ -1030,7 +1038,21 @@ int32_t ring_sweep_now()
     }
     if (pos > dur) pos = dur;                   /* clamp at the end of the track */
 
-    return (int32_t)((pos * 4096) / dur);
+    /* 16x SUB-STEP PRECISION, not whole 1/4096 turns.
+     *
+     * The ring is drawn by comparing each pixel's own turn value against this
+     * sweep, and at whole-step resolution that comparison is binary: a pixel is
+     * lit or it is not. On a 3 minute track one 1/4096 step is ~45 ms, which at
+     * the ~44 ms frame period means the sweep advances almost exactly ONE step
+     * per frame - and being near a 1:1 beat, it drifts in and out of phase, so
+     * some frames move the edge and some do not. That is the ring appearing to
+     * stop for a moment and then resume.
+     *
+     * Returning sixteenths lets draw_ring_band feather the leading edge across
+     * the fraction, so the arc grows continuously instead of snapping a pixel
+     * at a time. The value is still 0..4096 in whole turns; callers that want
+     * whole units shift down by RING_SUB_BITS. */
+    return (int32_t)((pos * (4096 << RING_SUB_BITS)) / dur);
 }
 
 /* Build the ring pixel list. Runs once, at init.
@@ -1231,8 +1253,32 @@ void draw_ring_band(uint16_t *band, int by, int first, int last, int32_t sweep)
                     continue;
                 }
 
-                const uint32_t opa = (rp_turn(rp[i]) <= sweep)
-                                   ? RING_OPA_ACT : RING_OPA_BG;
+                /* Feather the LEADING EDGE across the sweep's fractional
+                 * part, instead of switching hard from elapsed to unplayed.
+                 *
+                 * `sweep` now carries RING_SUB_BITS of sub-step precision, so
+                 * the pixel exactly at the head of the arc can be drawn part
+                 * way between the two opacities. Without this the edge moves
+                 * one whole 1/4096 step at a time - about 45 ms per step on a
+                 * 3 minute track, which at a ~44 ms frame is a near 1:1 beat
+                 * and reads as the ring stalling and catching up.
+                 *
+                 * Only the single step at the head is blended; everything
+                 * behind it is fully elapsed and everything ahead fully
+                 * unplayed, so this costs one compare and one lerp on a
+                 * handful of pixels per frame. */
+                const int32_t turn_sub = rp_turn(rp[i]) << RING_SUB_BITS;
+                const int32_t behind = sweep - turn_sub;
+
+                uint32_t opa;
+                if (behind >= RING_SUB_ONE)      opa = RING_OPA_ACT;
+                else if (behind < 0)             opa = RING_OPA_BG;
+                else {
+                    /* Partially swept: lerp between the two opacities by how
+                     * far into this step the head has travelled. */
+                    opa = (uint32_t)(((int32_t)RING_OPA_BG * (RING_SUB_ONE - behind)
+                                    + (int32_t)RING_OPA_ACT * behind) >> RING_SUB_BITS);
+                }
                 dst[x] = blend565(dst[x], 0xFFFF, (opa * cov) >> 8);
             }
         }
@@ -1393,7 +1439,13 @@ void draw_ring_band(uint16_t *band, int by, int first, int last, int32_t sweep)
                     else if (pyq < 0)          turn = 2048 + t;     /* SW */
                     else                       turn = 4096 - t;     /* NW */
                 }
-                const bool elapsed = turn <= sweep;
+                /* Fallback path: whole-step compare is fine here.
+                 *
+                 * This only runs when the precomputed geometry could not be
+                 * allocated, which costs frame rate anyway - the feathering
+                 * above is not worth duplicating for a path that should never
+                 * be taken. Shift the sweep back to whole turns to compare. */
+                const bool elapsed = turn <= (sweep >> RING_SUB_BITS);
 
                 const uint32_t opa = elapsed ? RING_OPA_ACT : RING_OPA_BG;
                 dst[x] = blend565(dst[x], 0xFFFF, (opa * (uint32_t)cov) >> 8);
@@ -3188,7 +3240,10 @@ extern "C" IRAM_ATTR void Vinyl_Record_FillBand(uint16_t *dst, int y0, int rows)
                             (int32_t)dx * frame_sweep_dy - (int32_t)(-dy) * frame_sweep_dx;
                         const int32_t dot =
                             (int32_t)dx * frame_sweep_dx + (int32_t)(-dy) * frame_sweep_dy;
-                        const bool elapsed = (frame_sweep <= 2048)
+                        /* Whole turns: frame_sweep carries RING_SUB_BITS of
+                         * fraction now (see ring_sweep_now), and this half-turn
+                         * test is against the 0..4096 scale. */
+                        const bool elapsed = ((frame_sweep >> RING_SUB_BITS) <= 2048)
                                            ? (cross <= 0 && dot >= 0)
                                            : (cross <= 0 || dot >= 0);
                         const uint32_t opa = elapsed ? RING_OPA_ACT : RING_OPA_BG;
