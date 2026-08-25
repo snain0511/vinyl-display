@@ -1008,6 +1008,23 @@ constexpr int RING_W       = 6;
 constexpr int RING_R_OUT   = VINYL_RECORD_D / 2 - RING_INSET;   /* 240 - the rim */
 constexpr int RING_R_IN    = RING_R_OUT - RING_W;               /* 234 */
 
+/* The orientation offset in the ring's own angular units.
+ *
+ * `turn` runs 0..4096 for a full revolution (12 bits, not degrees), so the
+ * conversion is deg * 4096 / 360. Rounded to nearest rather than truncated:
+ * at this radius one unit of turn is about 0.37 px of arc, so truncation would
+ * be invisible, but rounding costs nothing and keeps the ring's zero and the
+ * text's baseline derived from the same number without drift.
+ *
+ * Note the ring's zero is the oriented TOP while the text sits at the oriented
+ * BOTTOM. That is not an inconsistency to be corrected - the dial is supposed
+ * to start opposite the metadata - and it falls out of the shared constant
+ * because `turn` is measured from 12 o'clock while the scrim ramp is measured
+ * from the bottom edge. Both rotate by the same amount, so the half-turn
+ * between them is preserved automatically. */
+constexpr int32_t RING_ORIENT_TURN =
+    (int32_t)((VINYL_ORIENT_DEG * 4096 + 180) / 360);
+
 /* ── Precomputed ring geometry ───────────────────────────────────────────────
  *
  * The ring was the single most expensive thing in the frame: measured at 9.6 ms
@@ -1245,6 +1262,34 @@ bool build_ring_geom()
                         else if (pyq < 0)          turn = 2048 + t;
                         else                       turn = 4096 - t;
                     }
+
+                    /* ROTATE THE DIAL WITH THE PANEL. See VINYL_ORIENT_DEG.
+                     *
+                     * The ring's zero was hardcoded to 12 o'clock in PANEL
+                     * coordinates, which is only where the eye sees it when the
+                     * unit hangs at 0 degrees. It is also the one part of the
+                     * UI whose orientation is directly observable without
+                     * reference to anything else - the metadata can be read
+                     * upside down and still be found, but the ring's start is
+                     * a bare position - which is what made it the reference
+                     * that established the panel's actual rotation.
+                     *
+                     * The progress ring must start diametrically opposite the
+                     * metadata: the text sits at the oriented bottom, so the
+                     * dial starts at the oriented TOP and sweeps clockwise from
+                     * there. Adding the same offset the text and scrim use
+                     * keeps that relationship exact at any angle, because both
+                     * are expressed against the same "down".
+                     *
+                     * Applied at INIT, so it costs nothing per frame - the
+                     * stored angle is already in oriented coordinates and the
+                     * per-pixel compare against `sweep` is unchanged.
+                     *
+                     * Wrapped into 0..4095 because the compare against the
+                     * sweep assumes that range. */
+                    turn += RING_ORIENT_TURN;
+                    if (turn >= 4096) turn -= 4096;
+                    if (turn < 0)     turn += 4096;
 
                     if (pass == 1)
                         ring_pix[n] = rp_make(x, (uint32_t)cov, turn, false);
@@ -1526,6 +1571,13 @@ void draw_ring_band(uint16_t *band, int by, int first, int last, int32_t sweep)
                     else if (pyq < 0)          turn = 2048 + t;     /* SW */
                     else                       turn = 4096 - t;     /* NW */
                 }
+                /* Same oriented offset the precomputed path applies at init.
+                 * Kept here too so the fallback draws the identical dial rather
+                 * than silently reverting to 12 o'clock. */
+                turn += RING_ORIENT_TURN;
+                if (turn >= 4096) turn -= 4096;
+                if (turn < 0)     turn += 4096;
+
                 /* Fallback path: whole-step compare is fine here.
                  *
                  * This only runs when the precomputed geometry could not be

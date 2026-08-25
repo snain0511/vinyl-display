@@ -236,28 +236,64 @@ bool Vinyl_Record_SetArtJpeg(const uint8_t *jpeg, size_t len);
  * rectangular panel announces its own orientation - the bezel is visibly
  * crooked if it is mounted crooked - so "up" can be taken from the hardware. A
  * circle looks identical at every angle, so NOTHING on this display indicates
- * which way is up except the text and the shadow under it. The mount angle is
- * therefore not a fact to be measured and corrected; it is a free parameter,
- * and this constant is where it is chosen.
+ * which way is up except what is drawn on it. The mount angle is therefore not
+ * a fact to be measured and corrected; it is a free parameter, and this
+ * constant is where it is chosen.
  *
  * The IMU is NOT used for this, deliberately. It reads a ~45 degree tilt, but
  * that reading cannot distinguish a panel hanging at 45 degrees from a panel
  * hanging straight with the accelerometer soldered at 45 degrees on the PCB -
- * and on a round screen the two are indistinguishable to the eye as well. A
- * fixed constant is honest about that: it says where the text goes, which is
- * the only question the display actually has to answer.
+ * and on a round screen the two are indistinguishable to the eye as well.
  *
- * 0 puts the metadata along the panel's bottom edge, which is where the
- * unrotated code put it. 45 was measured on the wall-mounted unit: the block
- * was landing in the upper right, which is a 45 degree rotation of the bottom.
+ * ── HOW 135 WAS DERIVED, because guessing at it wasted a round trip ─────────
+ *
+ * THE PROGRESS RING IS THE INSTRUMENT. It is the only element whose
+ * orientation is observable on its own: text can be read at any angle and
+ * still be located, but the ring's start is a bare position with no content to
+ * interpret. It was also, at the time, still drawing its zero at hardcoded
+ * panel-north - so it reported the panel's rotation directly, uncontaminated
+ * by any correction.
+ *
+ * Two observations, taken together:
+ *
+ *   ring   drawn at panel 0 deg (north),  seen at SOUTH-WEST -> +225 deg
+ *   text   drawn at panel 180 + 45 = 225, seen at EAST (90)  -> +225 deg
+ *
+ * Both give the same answer independently, which is what makes it trustworthy:
+ * the PANEL IS ROTATED 225 DEGREES relative to the viewer.
+ *
+ * The correction is not 225. The text is authored at panel-south (180) and has
+ * to arrive at visual-south (180), so the code rotation C must satisfy
+ *
+ *     180 + C + 225 = 180  (mod 360)   ->   C = 135
+ *
+ * The earlier value of 45 came from the handoff's report that the block landed
+ * "in the upper right", read as a 45 degree offset. That was a description of
+ * where the text ENDED UP, not of the rotation needed to fix it, and applying
+ * it as a correction moved the block to east instead - which is what produced
+ * the second observation above.
+ *
+ * LESSON, and it is the reusable part: to measure a display's rotation, look
+ * at an element with a KNOWN ABSOLUTE POSITION and no rotational symmetry.
+ * Solve for the correction; do not use the observed offset as the correction.
+ *
+ * ── Relationships this constant must preserve ──────────────────────────────
+ *
+ * The metadata sits at the oriented BOTTOM and the progress ring starts at the
+ * oriented TOP, diametrically opposite it. That relationship is not maintained
+ * by a second constant: `turn` is measured from 12 o'clock and the scrim ramp
+ * from the bottom edge, so adding the same offset to both preserves the half
+ * turn between them automatically at any angle.
  *
  * COST. 0, 90, 180 and 270 are exact - the scrim's row ramp and the text mask
  * transpose or flip with no resampling. Any other angle needs the per-pixel
  * projection in the scrim pass and a rotated rasterisation of the text mask;
  * both are implemented, but the text is resampled once per track change rather
  * than being laid out natively, so a non-multiple-of-90 angle is very slightly
- * softer. That is the price of an arbitrary mount and it is paid once. */
-#define VINYL_ORIENT_DEG  45
+ * softer. 135 is a multiple of 45, so the resampling is symmetric and about as
+ * kind as an off-axis angle gets. That is the price of an arbitrary mount and
+ * it is paid once, at the track change. */
+#define VINYL_ORIENT_DEG  135
 
 /* Reveal timing, driven by the render task off esp_timer.
  *

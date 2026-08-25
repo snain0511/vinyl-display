@@ -281,8 +281,8 @@ static void Vinyl_StatsReport(lv_timer_t *t)
 {
     LV_UNUSED(t);
     static uint32_t last_seq;
-    if (vinyl_stats_seq == last_seq) return;
-    last_seq = vinyl_stats_seq;
+    const bool fresh = (vinyl_stats_seq != last_seq);
+    if (fresh) last_seq = vinyl_stats_seq;
 
     extern uint32_t vinyl_rec_us_clear, vinyl_rec_us_rot, vinyl_rec_us_push;
     extern uint32_t vinyl_rec_us_total, vinyl_rec_us_pre, vinyl_rec_us_gapmax;
@@ -294,7 +294,12 @@ static void Vinyl_StatsReport(lv_timer_t *t)
      * still delay LVGL enough to matter. */
     /* Period spread is reported unconditionally at a low rate, because it is
      * the number that says whether the rotation is SMOOTH - and a loop can be
-     * perfectly smooth while still tripping the "missed budget" test below. */
+     * perfectly smooth while still tripping the "missed budget" test below.
+     *
+     * Counted per CALL (1 s), not per fresh window: this body only runs when
+     * the render task has published a new 6 s window, so counting inside that
+     * gate printed once every 36 s and left five windows in six unobserved -
+     * exactly the windows a sporadic fault lives in. */
     static uint32_t spread_seq;
     if (++spread_seq >= 6) {
         spread_seq = 0;
@@ -374,6 +379,33 @@ static void Vinyl_StatsReport(lv_timer_t *t)
                      (unsigned)(vinyl_xfade_us / 1000 / f),
                      (unsigned)vinyl_xfade_worst_us,
                      (unsigned)(vinyl_xfade_mix_us / f));
+        }
+    }
+
+    /* Worst single frame since the last report, with its stage breakdown.
+     *
+     * The averages above cannot see a 100 ms frame among ~130 normal ones; the
+     * eye can. This names WHICH stage owned the slow frame:
+     *   rot   - rotation reads stalled (PSRAM contention)
+     *   scrim - overlay work (crossfade / metadata reveal)
+     *   push  - framebuffer write lost arbitration
+     *   pre   - once-per-frame prologue
+     *   gap   - time BETWEEN bands: the task was not running at all
+     *           (pre-empted, or the cache was disabled by a flash op) */
+    {
+        extern uint32_t vinyl_wf_total, vinyl_wf_rot, vinyl_wf_scrim;
+        extern uint32_t vinyl_wf_push, vinyl_wf_pre, vinyl_wf_gap;
+        extern uint32_t vinyl_wf_seq;
+        static uint32_t last_wf_seq;
+        if (vinyl_wf_seq != last_wf_seq) {
+            last_wf_seq = vinyl_wf_seq;
+            ESP_LOGW(MAIN_TAG,
+                     "worst frame: tot %u = rot %u + scrim %u + push %u"
+                     " + pre %u + gap %u",
+                     (unsigned)vinyl_wf_total, (unsigned)vinyl_wf_rot,
+                     (unsigned)vinyl_wf_scrim, (unsigned)vinyl_wf_push,
+                     (unsigned)vinyl_wf_pre, (unsigned)vinyl_wf_gap);
+            vinyl_wf_total = 0;      /* re-arm for the next window */
         }
     }
 
