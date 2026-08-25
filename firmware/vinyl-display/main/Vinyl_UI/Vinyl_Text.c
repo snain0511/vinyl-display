@@ -22,6 +22,8 @@
 #include <string.h>
 #include "esp_heap_caps.h"
 #include "esp_log.h"
+#include "Vinyl_Record.h"
+#include <math.h>
 
 static const char *TEXT_TAG = "VinylText";
 
@@ -153,6 +155,70 @@ static int32_t text_width(const char *s, const lv_font_t *font)
  * overwriting. Adjacent glyphs in a proportional font can overlap by a pixel at
  * their antialiased edges, and a plain store would let the second glyph's
  * transparent edge punch a hole in the first one's stem. */
+/* Rotation about the panel centre, applied as each glyph pixel is written.
+ *
+ * See VINYL_ORIENT_DEG in Vinyl_Record.h. The text is laid out exactly as it
+ * always was - centred, at the mockup's rows - and then the whole block is
+ * turned about the disc centre on its way into the mask. Laying out first and
+ * rotating second keeps kerning, centring and the clip width in the coordinate
+ * system they were designed in; only the final placement changes.
+ *
+ * FORWARD MAPPING, and it needs the spread. Rotating a source pixel to a
+ * destination leaves gaps - neighbouring sources can land on the same
+ * destination and leave a hole beside it - so each source pixel is written to
+ * the 2x2 destination block its rotated position falls in, weighted by the
+ * fractional part. That is a scatter with bilinear weights, which fills the
+ * gaps and antialiases the diagonal edges at the same time.
+ *
+ * The alternative - inverse mapping, walking destination pixels and sampling
+ * the source - is the usual advice and is wrong here, because the destination
+ * is the whole 480x480 disc and the source is a handful of small glyph boxes.
+ * Inverse mapping would walk 230 K pixels to place a few thousand. Forward
+ * mapping walks only the glyphs.
+ *
+ * At orientation 0 the rotation is the identity and the 2x2 spread collapses
+ * to a single full-weight write, so the unrotated case is bit-identical to
+ * what it was before. */
+/* Which line raster_line is currently drawing, stamped into row_line by
+ * mask_put. Set by raster_line around each call; see the row_line comment in
+ * Vinyl_Text.h for why the compositor cannot work this out geometrically. */
+static int8_t cur_line;
+
+static float  orient_sin, orient_cos;
+static bool   orient_ready;
+
+static void orient_init(void)
+{
+    if (orient_ready) return;
+    const float r = (float)VINYL_ORIENT_DEG * 3.14159265f / 180.0f;
+    orient_sin = sinf(r);
+    orient_cos = cosf(r);
+    orient_ready = true;
+}
+
+/* Write one weighted alpha sample into the mask, taking the maximum and
+ * extending the row span. Split out because the 2x2 spread calls it four
+ * times and the span bookkeeping must happen for every one of them. */
+static inline void mask_put(vinyl_text_mask_t *m, int x, int y, uint32_t a)
+{
+    if (a == 0) return;
+    if (x < 0 || x >= VINYL_TEXT_W || y < 0 || y >= VINYL_TEXT_H) return;
+    if (a > 255) a = 255;
+
+    uint8_t *row = mask_px[write_idx] + (size_t)y * VINYL_TEXT_W;
+    if ((uint8_t)a > row[x]) row[x] = (uint8_t)a;
+
+    if (m->row_line[y] < 0) m->row_line[y] = cur_line;
+
+    if (m->row_x1[y] < m->row_x0[y]) {            /* first pixel in this row */
+        m->row_x0[y] = (int16_t)x;
+        m->row_x1[y] = (int16_t)x;
+    } else {
+        if (x < m->row_x0[y]) m->row_x0[y] = (int16_t)x;
+        if (x > m->row_x1[y]) m->row_x1[y] = (int16_t)x;
+    }
+}
+
 static void blit_glyph(vinyl_text_mask_t *m, const lv_font_t *font,
                        uint32_t letter, uint32_t next, int pen_x, int base_y)
 {
@@ -163,24 +229,24 @@ static void blit_glyph(vinyl_text_mask_t *m, const lv_font_t *font,
     const uint8_t *bmp = lv_font_get_glyph_bitmap(font, letter);
     if (bmp == NULL) return;
 
+    orient_init();
+
     const int bpp = dsc.bpp;
 
     /* Glyph origin: box_h/ofs_y are relative to the baseline, y grows down. */
     const int gx0 = pen_x + dsc.ofs_x;
     const int gy0 = base_y - dsc.ofs_y - dsc.box_h;
 
+    /* Rotate about the panel centre. The layout coordinates are panel
+     * coordinates already (the mask is the full disc and VINYL_TEXT_Y0 is 0),
+     * so the centre is simply the middle of the mask. */
+    const float cx = (float)VINYL_TEXT_W * 0.5f;
+    const float cy = (float)VINYL_TEXT_H * 0.5f;
+
     for (int gy = 0; gy < dsc.box_h; gy++) {
-        const int y = gy0 + gy;
-        if (y < 0 || y >= VINYL_TEXT_H) continue;
-
-        uint8_t *row = mask_px[write_idx] + (size_t)y * VINYL_TEXT_W;
-
         for (int gx = 0; gx < dsc.box_w; gx++) {
-            const int x = gx0 + gx;
-            if (x < 0 || x >= VINYL_TEXT_W) continue;
-
             const uint32_t idx = (uint32_t)gy * dsc.box_w + gx;
-            uint8_t a;
+            uint32_t a;
             switch (bpp) {
                 case 8:
                     a = bmp[idx];
@@ -188,26 +254,43 @@ static void blit_glyph(vinyl_text_mask_t *m, const lv_font_t *font,
                 case 4:
                     a = (idx & 1) ? (bmp[idx >> 1] & 0x0F)
                                   : (bmp[idx >> 1] >> 4);
-                    a = (uint8_t)(a * 17);            /* 0..15 -> 0..255 */
+                    a = a * 17;                       /* 0..15 -> 0..255 */
                     break;
                 case 2:
                     a = (bmp[idx >> 2] >> (6 - 2 * (idx & 3))) & 0x03;
-                    a = (uint8_t)(a * 85);
+                    a = a * 85;
                     break;
                 default:  /* 1 bpp */
                     a = ((bmp[idx >> 3] >> (7 - (idx & 7))) & 1) ? 255 : 0;
                     break;
             }
             if (a == 0) continue;
-            if (a > row[x]) row[x] = a;
 
-            if (m->row_x1[y] < m->row_x0[y]) {        /* first pixel in this row */
-                m->row_x0[y] = (int16_t)x;
-                m->row_x1[y] = (int16_t)x;
-            } else {
-                if (x < m->row_x0[y]) m->row_x0[y] = (int16_t)x;
-                if (x > m->row_x1[y]) m->row_x1[y] = (int16_t)x;
-            }
+            /* Unrotated panel position of this glyph pixel. */
+            const float ux = (float)(gx0 + gx) - cx;
+            const float uy = (float)(gy0 + gy) - cy;
+
+            /* Clockwise by the orientation, so a positive angle carries the
+             * bottom of the panel round towards the right - which is the
+             * direction the block was observed to have moved. */
+            const float rx = ux * orient_cos - uy * orient_sin + cx;
+            const float ry = ux * orient_sin + uy * orient_cos + cy;
+
+            const int   ix = (int)floorf(rx);
+            const int   iy = (int)floorf(ry);
+            const float fx = rx - (float)ix;
+            const float fy = ry - (float)iy;
+
+            /* Bilinear scatter into the 2x2 block. */
+            const float w00 = (1.0f - fx) * (1.0f - fy);
+            const float w10 =         fx  * (1.0f - fy);
+            const float w01 = (1.0f - fx) *         fy;
+            const float w11 =         fx  *         fy;
+
+            mask_put(m, ix,     iy,     (uint32_t)((float)a * w00 + 0.5f));
+            mask_put(m, ix + 1, iy,     (uint32_t)((float)a * w10 + 0.5f));
+            mask_put(m, ix,     iy + 1, (uint32_t)((float)a * w01 + 0.5f));
+            mask_put(m, ix + 1, iy + 1, (uint32_t)((float)a * w11 + 0.5f));
         }
     }
 }
@@ -255,11 +338,14 @@ void Vinyl_Text_Set(const char *title, const char *artist)
     for (int y = 0; y < VINYL_TEXT_H; y++) {
         m->row_x0[y] = 0;
         m->row_x1[y] = -1;
+        m->row_line[y] = -1;
     }
 
     /* Same fonts and positions the labels used, so the reveal is pixel-identical
      * to the approved treatment — only the writer has changed. */
+    cur_line = 0;
     raster_line(m, title,  &lv_font_montserrat_16, VINYL_TEXT_TITLE_Y);
+    cur_line = 1;
     raster_line(m, artist, &lv_font_montserrat_14, VINYL_TEXT_ARTIST_Y);
 
     m->ready = true;

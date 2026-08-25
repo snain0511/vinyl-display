@@ -346,6 +346,37 @@ static void Vinyl_StatsReport(lv_timer_t *t)
                  (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM), die_c);
     }
 
+    /* The fade window, reported on its own.
+     *
+     * §18's fault was invisible to every other number here because a ~1 s run
+     * of slow frames inside a 6 s average barely moves the mean, and the
+     * min/max period measures adjacent-frame jitter, which is a different
+     * quantity. This fires once per completed crossfade and says what the fade
+     * actually cost: how long it ran in wall clock against the VINYL_ART_XFADE_MS
+     * it was asked for, how many frames fitted in that time, and the worst and
+     * mean cost of the mix itself.
+     *
+     * READ IT AS: `ms` far above VINYL_ART_XFADE_MS, or `frames` far below
+     * ms/period, means the fade is still stealing the frame rate. With the
+     * annulus mix the two should agree. */
+    {
+        extern uint32_t vinyl_xfade_frames, vinyl_xfade_us, vinyl_xfade_worst_us;
+        extern uint32_t vinyl_xfade_mix_us, vinyl_xfade_seq;
+        static uint32_t last_xf_seq;
+        if (vinyl_xfade_seq != last_xf_seq) {
+            last_xf_seq = vinyl_xfade_seq;
+            const unsigned f = vinyl_xfade_frames ? vinyl_xfade_frames : 1;
+            ESP_LOGW(MAIN_TAG,
+                     "xfade: %u ms over %u frames (%u ms/frame), "
+                     "mix worst %u us, mean %u us",
+                     (unsigned)(vinyl_xfade_us / 1000),
+                     (unsigned)vinyl_xfade_frames,
+                     (unsigned)(vinyl_xfade_us / 1000 / f),
+                     (unsigned)vinyl_xfade_worst_us,
+                     (unsigned)(vinyl_xfade_mix_us / f));
+        }
+    }
+
     if (vinyl_fps_x10 < 350 || vinyl_worst_us > 40000) {
         ESP_LOGW(MAIN_TAG,
                  "record: %.1f FPS, %u us/frame (scrim %u, rotate %u, push %u"

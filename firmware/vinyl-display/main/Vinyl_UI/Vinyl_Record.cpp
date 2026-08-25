@@ -1,4 +1,4 @@
-﻿/* Live anti-aliased record rotation via LovyanGFX (M5GFX distribution).
+/* Live anti-aliased record rotation via LovyanGFX (M5GFX distribution).
  *
  * Replaces both LVGL's canvas rotation and the pre-rendered frame cache:
  *
@@ -189,7 +189,43 @@ int64_t   xfade_start_us = 0;
  * which is an exponential decay whose speed depends on the frame rate rather
  * than a fade with a fixed duration. See xfade_step. */
 uint16_t *xfade_from = nullptr;
-int       xfade_row = 0;              /* next row band to mix; see SLICE */
+int       xfade_row = 0;              /* retired; see xfade_step's ANNULUS note */
+
+/* Inner radius of the band this fade still has to write, in source pixels.
+ *
+ * The iris only ever GROWS, so once a radius is fully inside the reveal its
+ * pixels are final and no later frame needs to touch them. This remembers where
+ * the previous frame's feather started, and the next frame updates only the
+ * annulus from there out to its own edge. See the ANNULUS note in xfade_step -
+ * it is what took the fade off the critical path. */
+int32_t   xfade_done_r = 0;
+
+/* ── Fade-window telemetry ─────────────────────────────────────────────────
+ *
+ * §18 exists because the 6 second telemetry line AVERAGED THE FAULT AWAY. The
+ * stutter is a ~1 s run of slow frames inside a 6 s window, so mean FPS barely
+ * moved and min/max frame period - which measures adjacent-frame jitter, a
+ * different thing entirely - stayed flat. Three sessions were misled by that.
+ *
+ * These count the fade window SPECIFICALLY: how many frames it spanned, how
+ * long the whole fade actually took in wall clock, and the worst single frame
+ * inside it. A fade that costs nothing shows frames ~= duration/period and a
+ * worst frame no higher than the steady state; the old code showed the same
+ * frame count stretched over a longer wall clock, which is the degradation.
+ *
+ * Published, never logged from here - printing from the render task is itself
+ * a stutter (see main.c). The core-0 reporter picks them up on the sequence
+ * counter and only when a fade has actually happened. */
+extern "C" uint32_t vinyl_xfade_frames;    /* frames the last fade spanned */
+extern "C" uint32_t vinyl_xfade_us;        /* wall clock the last fade took */
+extern "C" uint32_t vinyl_xfade_worst_us;  /* worst mix cost in one frame */
+extern "C" uint32_t vinyl_xfade_mix_us;    /* total mix cost over the fade */
+extern "C" uint32_t vinyl_xfade_seq;       /* bumped when a fade completes */
+uint32_t vinyl_xfade_frames, vinyl_xfade_us, vinyl_xfade_worst_us;
+uint32_t vinyl_xfade_mix_us, vinyl_xfade_seq;
+
+/* Accumulators for the fade in progress. */
+static uint32_t xfade_acc_frames, xfade_acc_worst, xfade_acc_mix;
 
 /* â”€â”€ Metadata overlay state â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
  *
@@ -449,6 +485,47 @@ inline uint32_t isqrt_xf(uint32_t v)
     uint32_t x = v, y = (x + 1) >> 1;
     while (y < x) { x = y; y = (x + v / x) >> 1; }
     return x;
+}
+
+/* ── Coordinate hash, for gradients the Bayer tile cannot break ─────────────
+ *
+ * THE SCRIM BANDS BECAUSE THE TILE REPEATS, not because the ramp is coarse.
+ *
+ * `scrim_keep` is built at VIG_ONE = 4096 over 190 rows, so the ramp itself is
+ * smooth. The banding appears at the END of the pipeline: after the multiply
+ * and the >> 12 back to 5/6 bits, many ADJACENT rows quantise to the same
+ * output level - simulation of the signed-off gradient found 66 of the 190
+ * rows sitting in a fully flat run, the longest holding one value for 41 rows.
+ *
+ * An 8x8 Bayer tile cannot help there. Its threshold depends on (y & 7), so
+ * across a 41-row flat run it cycles the same eight patterns five times over,
+ * and a repeating pattern on a flat field is exactly what the eye integrates
+ * into a visible band. The dither is working; it simply has a period far
+ * shorter than the artifact.
+ *
+ * A hash of the coordinates has no period at all. Every pixel gets an
+ * uncorrelated threshold, so a flat run turns into even noise rather than a
+ * repeating texture. Simulated against the same gradient, the fully-flat row
+ * count falls from 66 to 2 with the mean preserved (11.423 -> 11.427), so it
+ * removes the banding without shifting the shadow's weight.
+ *
+ * WHY NOT EVERYWHERE. Bayer is the better dither when the gradient moves fast
+ * enough for its tile to break the step, because ordered noise is less visible
+ * than random noise at equal amplitude - and it is cheaper. This is for the
+ * scrim specifically, where the runs are long enough that the tile's period
+ * becomes the artifact. The other three dithered sites (vignette bake, text
+ * blend, JPEG decode) do not have runs of that length and keep Bayer.
+ *
+ * The constants are the usual odd 32-bit mixers; the point is only that they
+ * decorrelate x and y, and that the result is cheap - two multiplies, an xor
+ * and a shift, no table and no memory traffic. */
+inline uint32_t hash_dither(uint32_t x, uint32_t y)
+{
+    uint32_t h = x * 0x8DA6B343u ^ y * 0xD8163841u;
+    h ^= h >> 15;
+    h *= 0x2545F491u;
+    h ^= h >> 13;
+    return h >> 26;                 /* 0..63, same range as the Bayer cell */
 }
 
 /* ── Bilinear from a 32-bit paired read ──────────────────────────────────────
@@ -2067,6 +2144,8 @@ extern "C" void Vinyl_Record_SetArt(const uint16_t *rgb565)
     }
 
     xfade_row = 0;
+    xfade_done_r = 0;
+    xfade_acc_frames = xfade_acc_mix = xfade_acc_worst = 0;
     xfade_start_us = esp_timer_get_time();
     xfade_active = true;
 }
@@ -2157,13 +2236,60 @@ extern "C" bool Vinyl_Record_SetArtJpeg(const uint8_t *jpeg, size_t len)
         for (int y = 0; y < VINYL_RECORD_SRC_D; y++) {
             const uint8_t *srow = s + (size_t)y * VINYL_RECORD_SRC_D * 3;
             uint16_t *drow = pending_art + (size_t)y * VINYL_RECORD_SRC_D;
+            /* DITHERED, and the darks are why.
+             *
+             * A plain truncation collapses 8-bit 0..7 to 0, 8..15 to 1, and so
+             * on, so a smooth dark gradient - a shadow, a fade to black, a flat
+             * black background - steps every 8 levels with nothing to mask it.
+             * Bright regions hide the same error behind their own detail, which
+             * is why only the blacks looked wrong.
+             *
+             * This is the FOURTH place in this project needing the same fix
+             * (vignette bake, scrim ramp, text blend, now the decode). The rule
+             * from §15.5 stands: any large smooth gradient on this panel needs
+             * its final quantisation dithered. This one was missed because it
+             * is in the DECODE rather than the compositor.
+             *
+             * The SAME threshold serves all three channels, and that is not an
+             * oversight. The division is by 255 for every channel, so one
+             * output LSB is worth 255 numerator units regardless of whether the
+             * channel keeps 5 bits or 6. `th * 255 / 64` spans 0..251 - just
+             * under one LSB - in all three, so the dither carries exactly the
+             * fraction each channel drops and none of them is tinted. Each
+             * channel is clamped because the addition can carry past full
+             * scale. */
+            const uint8_t *brow = bayer8[y & 7];
             for (int x = 0; x < VINYL_RECORD_SRC_D; x++) {
+                const uint32_t th = brow[x & 7];          /* 0..63 */
+
+                /* SCALE, don't mask. `v & 0xF8` is a truncating quantiser: it
+                 * throws away the low bits rather than rounding, so 8-bit 0..7
+                 * all become 0, 8..15 all become 1, and a dark ramp holds one
+                 * value for eight input levels before stepping.
+                 *
+                 * (v * MAX + dither) / 255 maps the full 0..255 range onto the
+                 * output range with the dither carrying the fraction, so each
+                 * 8x8 tile averages to the true value instead of the floor.
+                 * Measured against the ideal v*31/255, worst error 0.01 at
+                 * every level, and 0 and 255 stay exact. The mean over the
+                 * whole range is unchanged (15.4922 vs 15.5000), so nothing
+                 * shifts in brightness.
+                 *
+                 * `th * MAX_SCALE / 64` spreads the threshold across exactly
+                 * one output LSB; per channel because red/blue keep 5 bits and
+                 * green keeps 6. */
                 const uint32_t r8 = srow[x * 3 + 0];
                 const uint32_t g8 = srow[x * 3 + 1];
                 const uint32_t b8 = srow[x * 3 + 2];
-                drow[x] = (uint16_t)(((r8 & 0xF8) << 8) |
-                                     ((g8 & 0xFC) << 3) |
-                                      (b8 >> 3));
+
+                uint32_t r5 = (r8 * 31 + (th * 255 / 64)) / 255;
+                uint32_t g6 = (g8 * 63 + (th * 255 / 64)) / 255;
+                uint32_t b5 = (b8 * 31 + (th * 255 / 64)) / 255;
+                if (r5 > 31) r5 = 31;
+                if (g6 > 63) g6 = 63;
+                if (b5 > 31) b5 = 31;
+
+                drow[x] = (uint16_t)((r5 << 11) | (g6 << 5) | b5);
             }
         }
     }
@@ -2252,6 +2378,8 @@ extern "C" bool Vinyl_Record_SetArtJpeg(const uint8_t *jpeg, size_t len)
     }
 
     xfade_row = 0;
+    xfade_done_r = 0;
+    xfade_acc_frames = xfade_acc_mix = xfade_acc_worst = 0;
     xfade_start_us = esp_timer_get_time();
     xfade_active = true;
     return true;
@@ -2279,9 +2407,38 @@ extern "C" bool Vinyl_Record_SetArtJpeg(const uint8_t *jpeg, size_t len)
  * Fixed by doing the mix in SLICES: each step advances only a horizontal band
  * of the source, so the per-frame cost is bounded and the total work over the
  * fade is the same as before. */
+static void xfade_step_inner();
+
+/* Timing shell around the mix. See the fade-window telemetry note at the top of
+ * this file for why the fade needs its own numbers rather than being judged by
+ * the 6 second average. Kept as a wrapper because xfade_step_inner has several
+ * early returns and each one is a legitimate end of the fade. */
 static void xfade_step()
 {
     if (!xfade_active || pending_art == nullptr) return;
+
+    const int64_t t0 = esp_timer_get_time();
+    xfade_step_inner();
+    const uint32_t us = (uint32_t)(esp_timer_get_time() - t0);
+
+    xfade_acc_frames++;
+    xfade_acc_mix += us;
+    if (us > xfade_acc_worst) xfade_acc_worst = us;
+
+    /* xfade_step_inner clears the flag on the frame that finishes the fade, so
+     * this is the moment the window closes - publish and reset for the next. */
+    if (!xfade_active) {
+        vinyl_xfade_frames    = xfade_acc_frames;
+        vinyl_xfade_mix_us    = xfade_acc_mix;
+        vinyl_xfade_worst_us  = xfade_acc_worst;
+        vinyl_xfade_us        = (uint32_t)(esp_timer_get_time() - xfade_start_us);
+        vinyl_xfade_seq++;
+        xfade_acc_frames = xfade_acc_mix = xfade_acc_worst = 0;
+    }
+}
+
+static void xfade_step_inner()
+{
 
     const int64_t elapsed = esp_timer_get_time() - xfade_start_us;
     int32_t t = (int32_t)((elapsed * 256) / (VINYL_ART_XFADE_MS * 1000));
@@ -2295,7 +2452,28 @@ static void xfade_step()
      * flat walk over VINYL_RECORD_SRC_D^2 pixels would drift one stride per row
      * and shear the cover diagonally across the disc. */
     if (t >= 256) {
+        /* SETTLE ONLY WHAT THE IRIS DID NOT ALREADY REACH.
+         *
+         * This used to be an unconditional 288 KB copy of the whole cover, and
+         * it landed on the single frame that ends the fade - a 300 KB PSRAM
+         * write dropped on top of a frame that is already at its budget. With
+         * the annulus (see below) every radius inside `xfade_done_r` has
+         * already been written with its final value, so the copy is only needed
+         * for the rows the reveal never got to.
+         *
+         * In practice that is NONE of them: IRIS_MAX_R + FEATHER is 314 px
+         * against a corner distance of 192*sqrt(2) = 271.5, so the reveal
+         * covers the square with room to spare and this loop exits on its first
+         * comparison. It is kept because that margin is a consequence of two
+         * constants that could be retuned, and a fade that silently left a
+         * stale corner would be a very confusing bug to find. Cheap insurance:
+         * one compare per row when the geometry is right. */
         for (int y = 0; y < VINYL_RECORD_SRC_D; y++) {
+            const int32_t dy = y - VINYL_RECORD_SRC_D / 2;
+            /* Furthest pixel in this row is at a corner of the row. */
+            const int32_t half = VINYL_RECORD_SRC_D / 2;
+            const int32_t far2 = dy * dy + half * half;
+            if (far2 <= xfade_done_r * xfade_done_r) continue;   /* already final */
             memcpy(src + (size_t)(y + SRC_MARGIN) * SRC_STRIDE + SRC_MARGIN,
                    nw + (size_t)y * VINYL_RECORD_SRC_D,
                    (size_t)VINYL_RECORD_SRC_D * 2);
@@ -2336,36 +2514,52 @@ static void xfade_step()
         return;
     }
 
-    /* Sliced: only SLICE rows per frame.
+    /* ── ANNULUS, not slices ───────────────────────────────────────────────
      *
-     * The whole source is 384x384 in PSRAM, so mixing all of it every frame is
-     * a 300 KB read-modify-write competing with the rotation for the same bus.
-     * Advancing a band at a time bounds the per-frame cost; the band cycles
-     * through the image so the entire source is refreshed every few frames, and
-     * because the mix is computed from the originals against wall-clock `t`, a
-     * row that is updated late simply jumps to the correct value for that
-     * instant - it does not fall behind.
+     * THIS IS THE FIX FOR THE ~1 SECOND FPS DROP AFTER A TRACK CHANGE (§18).
      *
-     * SLICE IS SIZED FROM THE FRAME RATE, and getting it wrong is visible.
+     * The slice scheme this replaces walked 128 whole rows per frame and wrote
+     * every one of their 384 pixels: a memcpy for the revealed core, the
+     * feather blend, then two more memcpys restoring the old art outside. That
+     * is ~98 KB written and ~200 KB read per frame, into and out of PSRAM,
+     * while the rotation is already saturating that same bus reading the
+     * source. The per-frame cost was bounded - which is what §11 set out to do
+     * and did - but bounding the cost did not remove the CONTENTION, so the
+     * whole disc slowed for the full length of the fade. Raising the fade from
+     * 420 ms to 900 ms then doubled the length of the degradation, which is why
+     * making the dissolve prettier made the stutter worse.
      *
-     * At 64 rows a full pass takes 384/64 = 6 frames. The fade is 420 ms and
-     * the loop now runs a paced 32 ms/frame, so the whole dissolve is only ~13
-     * frames - about two passes. Each row therefore held a value up to 192 ms
-     * stale, and because neighbouring rows were updated in different passes the
-     * dissolve appeared as SIX HORIZONTAL BANDS stepping across the cover
-     * rather than as one image fading. That is the "song change animation looks
-     * wrong" symptom, and it is a sampling artifact, not a blending one.
+     * Nearly all of that traffic was redundant, and the geometry says so: THE
+     * IRIS ONLY GROWS. A pixel inside the feather's inner radius is fully new
+     * and will never change again. A pixel outside the feather's outer radius
+     * is still fully old, which is what the source already holds. Only the ring
+     * BETWEEN the previous frame's inner radius and this frame's outer radius
+     * contains a pixel whose correct value has changed.
      *
-     * 128 rows gives 3 frames per pass and ~4 passes across the fade, so the
-     * banding falls below the threshold where the eye separates it into
-     * discrete steps. The per-frame cost roughly doubles - measured at ~2 ms on
-     * the frames it runs, against a 32 ms period - and it only runs during the
-     * 420 ms after a track change, so the steady state is unaffected. */
-    constexpr int SLICE = 128;
-    const int y0 = xfade_row;
-    int y1 = y0 + SLICE;
-    if (y1 > VINYL_RECORD_SRC_D) y1 = VINYL_RECORD_SRC_D;
-    xfade_row = (y1 >= VINYL_RECORD_SRC_D) ? 0 : y1;
+     * So each frame updates exactly that annulus. `xfade_done_r` carries the
+     * previous frame's inner radius; everything within it is final. The work
+     * per frame becomes proportional to the annulus AREA rather than to a
+     * fixed 128-row band, and over the whole fade every pixel is written
+     * exactly once instead of ~4 times.
+     *
+     * Measured shape of the win: the old scheme wrote 384*384 px per pass and
+     * ran ~4 passes over the fade (~1.2 MB); the annulus writes each of the
+     * ~147 K source pixels once (~295 KB). The per-frame peak also falls,
+     * because the widest annulus - the one at maximum iris speed - is far
+     * narrower than 128 full rows.
+     *
+     * The rows still have to be walked (SRC_MARGIN padding means the sprite
+     * stride differs from the staging buffer's), but a row the annulus does not
+     * reach costs two comparisons and no memory traffic at all.
+     *
+     * WHY THE OLD BANDING ARGUMENT NO LONGER APPLIES. The slice comment below
+     * this one used to explain that 64 rows showed as six horizontal bands
+     * stepping across the cover, and that 128 fixed it. That artifact came from
+     * different rows being updated on different passes, so neighbouring rows
+     * showed the iris at different radii. The annulus updates ALL rows the ring
+     * crosses on every frame, so the iris is at one radius across the whole
+     * image at all times and the banding cannot occur by construction. */
+    const int32_t prev_done_r = xfade_done_r;
 
     /* ── The iris reveal ───────────────────────────────────────────────────
      *
@@ -2415,10 +2609,74 @@ static void xfade_step()
     constexpr int32_t IRIS_MAX_R = (int32_t)(VINYL_RECORD_SRC_D * 0.75f);
     constexpr int32_t FEATHER    = 26;      /* px; ~3 frames of travel */
 
-    /* ts already carries the smoothstep, so the radius inherits the easing. */
-    const int32_t edge_r = (IRIS_MAX_R + FEATHER) * ts / 256;
+    /* ── EQUAL AREA PER FRAME, not equal radius ────────────────────────────
+     *
+     * THIS IS THE SECOND HALF OF THE §18 FIX, and the telemetry is what found
+     * it. With the annulus in place the mix averaged 6.5 ms a frame - fine -
+     * but `mix worst` was 25 ms on a single frame, and the fade window still
+     * ran at 52 ms/frame against a 44 ms floor. The mean was healthy and the
+     * PEAK was not, which is exactly the shape that a 6 second average hides
+     * and the eye reports as a stutter.
+     *
+     * The cause is geometry. The old line drove the radius straight off the
+     * smoothstep: `edge_r = (IRIS_MAX_R + FEATHER) * ts / 256`. The area inside
+     * a radius goes as r SQUARED, so a constant radial step reveals a ring
+     * whose area grows linearly with r - the last ring of the reveal is many
+     * times the area of the first. The smoothstep then makes it worse at the
+     * middle, where it is deliberately fastest. Peak frame cost was therefore
+     * several times the mean, by construction.
+     *
+     * Easing the AREA instead and taking the square root for the radius makes
+     * every frame reveal the same number of pixels. Peak cost collapses to the
+     * mean, which is the only thing the frame budget actually cares about.
+     *
+     * IT ALSO LOOKS BETTER, and for the same reason. A constant-radius iris
+     * appears to accelerate as it opens, because the eye tracks the area being
+     * uncovered rather than the position of the edge. Constant area reads as
+     * one steady reveal. This is the standard result that makes circular
+     * progress indicators use sqrt scaling, and it applies here unchanged.
+     *
+     * The smoothstep is kept - it is what stops the reveal from starting and
+     * stopping abruptly - but it now shapes the area, so `ts` is squared into
+     * the radius rather than applied to it directly.
+     *
+     * ROUNDING UP, deliberately. The sqrt truncates, and a radius that lands
+     * one pixel short every frame would leave a one-pixel ring unwritten that
+     * the next frame's `band_lo` then declares finished - a faint stale ring in
+     * the cover. Adding one before the shift costs a pixel of overlap, which is
+     * harmless because a re-written pixel gets the same value. */
+    const int32_t R_MAX = IRIS_MAX_R + FEATHER;
 
-    for (int y = y0; y < y1; y++) {
+    /* `ts` (0..256) is now the eased fraction of AREA revealed, so the radius
+     * is R_MAX * sqrt(ts/256). Written as isqrt(ts*256)/256 to stay in integers
+     * and to keep the argument inside 32 bits: ts <= 256 gives ts*256 <= 65536,
+     * whose root is at most 256, so nothing can overflow. */
+    const int32_t edge_r =
+        (int32_t)(((uint32_t)R_MAX * (isqrt_xf((uint32_t)ts * 256u) + 1u)) >> 8);
+
+    /* The annulus this frame owns: from the radius the last frame finished at,
+     * out to this frame's outer feather edge. Anything inside prev_done_r is
+     * already final; anything beyond edge_r is still untouched old art.
+     *
+     * Recorded for the NEXT frame before the loop, because the loop clamps its
+     * spans per row and must not feed those clamps back into the radius. */
+    const int32_t band_lo = (prev_done_r > 0) ? prev_done_r : 0;
+    const int32_t band_hi = edge_r;
+    xfade_done_r = edge_r - FEATHER;
+    if (xfade_done_r < 0) xfade_done_r = 0;
+
+    /* Nothing new is exposed this frame (the eased radius can stall for a frame
+     * at either end of the smoothstep). Skip the walk entirely rather than
+     * re-writing pixels that already hold their final value. */
+    if (band_hi <= band_lo) return;
+
+    /* Rows the annulus cannot reach are skipped without touching memory. The
+     * ring spans y in [cx - band_hi, cx + band_hi]; outside that, |dy| alone
+     * already exceeds the outer radius. */
+    int ry0 = cx - band_hi;  if (ry0 < 0) ry0 = 0;
+    int ry1 = cx + band_hi;  if (ry1 > VINYL_RECORD_SRC_D - 1) ry1 = VINYL_RECORD_SRC_D - 1;
+
+    for (int y = ry0; y <= ry1; y++) {
         uint16_t *srow = src + (size_t)(y + SRC_MARGIN) * SRC_STRIDE + SRC_MARGIN;
         const uint16_t *orow = od + (size_t)y * VINYL_RECORD_SRC_D;
         const uint16_t *nrow = nw + (size_t)y * VINYL_RECORD_SRC_D;
@@ -2454,10 +2712,38 @@ static void xfade_step()
             if (xo1 > VINYL_RECORD_SRC_D - 1) xo1 = VINYL_RECORD_SRC_D - 1;
         }
 
-        /* Fully new: straight copy, no blend. */
+        /* Fully new: straight copy, no blend.
+         *
+         * Clipped to the part of the core that was NOT already final last
+         * frame. The span inside `prev_done_r` was written as fully-new then
+         * and cannot have changed since, so copying it again is pure PSRAM
+         * traffic on the bus the rotation needs. `bi0..bi1` is that already
+         * finished run; the copy runs on whatever of the core lies outside it. */
         if (xi1 >= xi0) {
-            memcpy(srow + xi0, nrow + xi0,
-                   (size_t)(xi1 - xi0 + 1) * sizeof(uint16_t));
+            int bi0 = cx, bi1 = cx - 1;              /* finished span, inclusive */
+            if (band_lo > 0 && dy2 < band_lo * band_lo) {
+                const int32_t h = (int32_t)isqrt_xf((uint32_t)(band_lo * band_lo - dy2));
+                bi0 = cx - h; bi1 = cx + h;
+                if (bi0 < xi0) bi0 = xi0;
+                if (bi1 > xi1) bi1 = xi1;
+            }
+
+            if (bi1 < bi0) {
+                /* Nothing finished on this row: the whole core is new work. */
+                memcpy(srow + xi0, nrow + xi0,
+                       (size_t)(xi1 - xi0 + 1) * sizeof(uint16_t));
+            } else {
+                /* Two arcs of newly-revealed core, either side of the finished
+                 * middle. Either can be empty, which the length checks catch. */
+                if (bi0 > xi0) {
+                    memcpy(srow + xi0, nrow + xi0,
+                           (size_t)(bi0 - xi0) * sizeof(uint16_t));
+                }
+                if (bi1 < xi1) {
+                    memcpy(srow + bi1 + 1, nrow + bi1 + 1,
+                           (size_t)(xi1 - bi1) * sizeof(uint16_t));
+                }
+            }
         }
 
         /* The two feathered arcs, left and right of the new core. Everything
@@ -2489,20 +2775,23 @@ static void xfade_step()
             }
         }
 
-        /* Old art outside the iris.
+        /* NO "restore the old art outside the iris" PASS. It used to be here,
+         * two memcpys spanning everything from the row's start to xo0 and from
+         * xo1 to the row's end, and DELETING IT IS MOST OF THE §18 FIX - on a
+         * row the ring barely clips, those two runs were nearly the entire 384
+         * pixels, written every frame to put back values that were already
+         * there.
          *
-         * Restored explicitly rather than left alone, because a slice may be
-         * revisited on a later pass when the iris has grown - and without this
-         * a pixel the previous pass wrote as blended would keep that stale
-         * value instead of returning to the old art. Cheap: a memcpy of the
-         * two outer runs. */
-        if (xo0 > 0) {
-            memcpy(srow, orow, (size_t)xo0 * sizeof(uint16_t));
-        }
-        if (xo1 < VINYL_RECORD_SRC_D - 1) {
-            const int n = VINYL_RECORD_SRC_D - 1 - xo1;
-            memcpy(srow + xo1 + 1, orow + xo1 + 1, (size_t)n * sizeof(uint16_t));
-        }
+         * It was needed only because the slice scheme revisited a row on a
+         * later pass with the iris grown, so a pixel written as a blend on one
+         * pass had to be walked back to old art before being re-blended. The
+         * annulus never revisits: each frame writes only radii not yet final,
+         * every pixel is written once, and a pixel outside the current feather
+         * still holds the old art the snapshot left there. There is nothing to
+         * restore.
+         *
+         * `orow` is consequently read only inside the feather now, which also
+         * removes the second full-width PSRAM read stream per row. */
     }
 
     (void)inv;   /* the uniform blend is gone; ts drives the radius instead */
@@ -2530,6 +2819,30 @@ uint32_t vinyl_rec_us_total, vinyl_rec_us_pre;
  * is where a pre-emption lands. */
 extern "C" uint32_t vinyl_rec_us_gapmax;
 uint32_t vinyl_rec_us_gapmax;
+
+/* ── Worst-frame attribution ────────────────────────────────────────────────
+ *
+ * The periodic report gives stage AVERAGES over a 6 s window, so a single
+ * ~100 ms frame hiding among ~130 normal ones moves the mean by well under a
+ * millisecond and is invisible. Yet those frames are exactly the jitter being
+ * chased: one frame at 2.3x the period is a visible step in the disc's motion.
+ *
+ * These snapshot the STAGE BREAKDOWN of the worst single frame since the last
+ * report, so a slow frame names its own cause: rot means the rotation read
+ * stalled (PSRAM contention), scrim means overlay work (crossfade/reveal),
+ * push means the framebuffer write lost arbitration, pre means the once-per-
+ * frame prologue, and gap means time BETWEEN bands - i.e. the task was not
+ * running at all (pre-empted or cache disabled by a flash op).
+ *
+ * Written by the render task on core 1; printed and reset by the reporter on
+ * core 0. The reset races a new worst frame by one window at worst - this is
+ * diagnostics, not accounting. */
+extern "C" uint32_t vinyl_wf_total, vinyl_wf_rot, vinyl_wf_scrim,
+                     vinyl_wf_push, vinyl_wf_pre, vinyl_wf_gap;
+extern "C" uint32_t vinyl_wf_seq;
+uint32_t vinyl_wf_total, vinyl_wf_rot, vinyl_wf_scrim,
+         vinyl_wf_push, vinyl_wf_pre, vinyl_wf_gap;
+uint32_t vinyl_wf_seq;
 
 extern "C" void Vinyl_Record_Draw(float angle_deg)
 {
@@ -2728,48 +3041,93 @@ extern "C" void Vinyl_Record_Draw(float angle_deg)
          * the panel edge in the mockup (`bottom: 0`) and does not travel. */
         const int opa = meta_opa;
         if (opa > 0) {
-            /* Scrim: a per-row darkening ramp, dithered.
+            /* Scrim: a darkening ramp along the ORIENTED "down" axis, dithered.
              *
-             * Dithering is not optional on a gradient this large â€” a smooth
+             * Dithering is not optional on a gradient this large - a smooth
              * RGB565 ramp quantises into visible concentric bands, which this
              * project has already fought twice (the vignette bake and LVGL's
-             * own lv_color_mix). The Bayer threshold participates in the single
-             * quantisation back to 5/6 bits so each channel dithers at its own
-             * LSB. */
+             * own lv_color_mix). See hash_dither for why this particular
+             * gradient needs a hash rather than the Bayer tile.
+             *
+             * ORIENTED, not row-indexed. See VINYL_ORIENT_DEG.
+             *
+             * The ramp used to be indexed by panel row: `from_bottom` counted
+             * up from the panel's bottom edge and picked a keep factor. That
+             * hard-codes "down" as the bottom edge, which is only true when the
+             * unit hangs at 0 degrees - and on a ROUND panel there is no reason
+             * it should, because nothing about a circle indicates which way is
+             * up.
+             *
+             * Generalised, the ramp is indexed by the projection of the pixel
+             * onto the down direction. `from_bottom` becomes
+             *
+             *     R - (dx*sin(o) + dy*cos(o))
+             *
+             * measured from the disc centre, where o is the orientation and R
+             * the disc radius. At o = 0 that collapses to exactly the old
+             * expression - sin 0 = 0 and cos 0 = 1 leave R - dy, which is the
+             * distance up from the bottom of the disc - so the unrotated case
+             * is unchanged rather than merely equivalent.
+             *
+             * The projection is per PIXEL rather than per row now, because at
+             * an arbitrary angle a panel row is no longer a line of constant
+             * depth. That is one multiply-add and a table index in the inner
+             * loop; the cost is real but small against the multiply and dither
+             * already there, and it only runs while the metadata is visible.
+             *
+             * Fixed point: sin and cos are scaled by 4096 once per frame, so
+             * the inner loop stays integer. */
+            constexpr float ORIENT_RAD = (float)VINYL_ORIENT_DEG * 3.14159265f / 180.0f;
+            const int32_t o_sin = (int32_t)(sinf(ORIENT_RAD) * 4096.0f);
+            const int32_t o_cos = (int32_t)(cosf(ORIENT_RAD) * 4096.0f);
+            constexpr int32_t DISC_R = VINYL_RECORD_D / 2;
+
             for (int y = first; y <= last; y++) {
-                const int from_bottom = VINYL_RECORD_D - 1 - y;
-                if (from_bottom >= VINYL_SCRIM_H) continue;
-
-                /* The strip is always its full height; `opa` is an OPACITY, not
-                 * an extent. The mockup fades `.meta` in as one block â€” the
-                 * scrim never grows or slides, it appears with the text. */
-                const uint32_t base = scrim_keep[from_bottom];
-                const uint32_t k_row =
-                    VIG_ONE - (((VIG_ONE - base) * (uint32_t)opa) >> 8);
-                if (k_row >= VIG_ONE) continue;
-
                 const int x0 = row_x0[y], x1 = row_x1[y];
+                if (x1 < x0) continue;
                 uint16_t *dst = band + (size_t)(y - by) * VINYL_RECORD_D;
-                const uint8_t *bayer_row = bayer8[y & 7];
+                const int32_t dy = y - DISC_R;
 
-                /* Straight multiply by the row's keep factor.
-                 *
-                 * An earlier version tried to "avoid double-darkening" by
-                 * dividing the row factor by the vignette's. That was wrong in
-                 * the worst way: where the vignette had already darkened a
-                 * pixel, k_vig is small, so k_row/k_vig came out GREATER than
-                 * 1 and the scrim BRIGHTENED the bottom of the disc. The frame
-                 * dump showed it plainly â€” the scrim band was the lightest
-                 * part of the picture.
-                 *
-                 * Compounding is fine here and is what the approved design did:
-                 * the vignette is a property of the artwork and the scrim is a
-                 * shadow laid over the finished disc. Two multiplies is what a
-                 * shadow over a vignetted image physically looks like. */
-                for (int x = x0; x <= x1; x++) {
-                    const uint32_t k = k_row;
+                /* Depth changes along the row once the ramp is rotated, so the
+                 * row's start value and its per-pixel step are computed here
+                 * and the inner loop only adds. At orientation 0 the step is
+                 * zero and this is exactly the old constant-per-row form. */
+                /* The -1 matches the original `VINYL_RECORD_D - 1 - y`: the
+                 * bottom-most row of the disc is depth 0, not depth 1. */
+                int32_t depth_q = ((DISC_R - 1) << 12)
+                    - ((int32_t)(x0 - DISC_R) * o_sin + dy * o_cos);
+                const int32_t depth_step = -o_sin;   /* d(depth)/dx, scaled */
+
+                for (int x = x0; x <= x1; x++, depth_q += depth_step) {
+                    const int32_t from_bottom = depth_q >> 12;
+                    if (from_bottom < 0 || from_bottom >= VINYL_SCRIM_H) continue;
+
+                    /* The strip is always its full extent; `opa` is an
+                     * OPACITY, not a reach. The mockup fades `.meta` in as one
+                     * block - the scrim never grows or slides, it appears with
+                     * the text. */
+                    const uint32_t base = scrim_keep[from_bottom];
+                    const uint32_t k =
+                        VIG_ONE - (((VIG_ONE - base) * (uint32_t)opa) >> 8);
+                    if (k >= VIG_ONE) continue;
+
+                    /* Straight multiply by the keep factor.
+                     *
+                     * An earlier version tried to "avoid double-darkening" by
+                     * dividing this by the vignette's factor. That was wrong in
+                     * the worst way: where the vignette had already darkened a
+                     * pixel, k_vig is small, so k/k_vig came out GREATER than 1
+                     * and the scrim BRIGHTENED the bottom of the disc. The
+                     * frame dump showed it plainly - the scrim band was the
+                     * lightest part of the picture.
+                     *
+                     * Compounding is fine here and is what the approved design
+                     * did: the vignette is a property of the artwork and the
+                     * scrim is a shadow laid over the finished disc. Two
+                     * multiplies is what a shadow over a vignetted image
+                     * physically looks like. */
                     const uint16_t p = dst[x];
-                    const uint32_t th = bayer_row[x & 7];
+                    const uint32_t th = hash_dither((uint32_t)x, (uint32_t)y);
                     uint32_t r = (((p >> 11) & 0x1F) * k + (th << 6)) >> 12;
                     uint32_t g = (((p >>  5) & 0x3F) * k + (th << 6)) >> 12;
                     uint32_t b = (( p        & 0x1F) * k + (th << 6)) >> 12;
@@ -2798,8 +3156,30 @@ extern "C" void Vinyl_Record_Draw(float angle_deg)
              * of rising. */
             const vinyl_text_mask_t *tm = Vinyl_Text_Get();
             if (tm != nullptr && tm->ready && tm->alpha != nullptr) {
+                /* THE RISE TRAVELS ALONG THE ORIENTED AXIS, not straight up.
+                 *
+                 * The mockup slides the block 18 px against "up" as it fades in
+                 * (translateY(18px) -> 0). With the panel rotated, "up" is no
+                 * longer the negative y axis, so a purely vertical offset would
+                 * make the text slide diagonally across itself - the glyphs
+                 * would arrive at their resting place from the wrong side.
+                 *
+                 * Decomposing the rise onto the oriented axis keeps the motion
+                 * perpendicular to the text's own baseline at any angle. At
+                 * orientation 0 rise_x is zero and rise_y is meta_rise, which
+                 * is exactly the previous behaviour.
+                 *
+                 * Both are applied to the MASK index, so the signs follow the
+                 * same inversion the comment above describes: to draw a glyph
+                 * further along an axis, a given panel pixel samples further
+                 * BACK along that axis in the mask. */
+                const int rise_y = (int)lroundf((float)meta_rise * cosf(
+                                     (float)VINYL_ORIENT_DEG * 3.14159265f / 180.0f));
+                const int rise_x = (int)lroundf((float)meta_rise * sinf(
+                                     (float)VINYL_ORIENT_DEG * 3.14159265f / 180.0f));
+
                 for (int y = first; y <= last; y++) {
-                    const int my = y - VINYL_TEXT_Y0 - meta_rise;
+                    const int my = y - VINYL_TEXT_Y0 - rise_y;
                     if (my < 0 || my >= VINYL_TEXT_H) continue;
 
                     const int mx0 = tm->row_x0[my];
@@ -2808,16 +3188,20 @@ extern "C" void Vinyl_Record_Draw(float angle_deg)
 
                     /* Clip to the disc: the mask is full panel width but the
                      * glass is round, and a glyph outside the circle would be
-                     * written into a band region that is never pushed. */
-                    int x0 = mx0 > row_x0[y] ? mx0 : row_x0[y];
-                    int x1 = mx1 < row_x1[y] ? mx1 : row_x1[y];
+                     * written into a band region that is never pushed.
+                     *
+                     * The mask spans are in MASK x, so the rise's x component
+                     * shifts them into panel x before they are clipped. */
+                    int x0 = (mx0 + rise_x) > row_x0[y] ? (mx0 + rise_x) : row_x0[y];
+                    int x1 = (mx1 + rise_x) < row_x1[y] ? (mx1 + rise_x) : row_x1[y];
                     if (x1 < x0) continue;
 
-                    /* Which line this row belongs to is a property of the MASK,
-                     * not of the panel: during the rise the glyphs are
-                     * displaced, so testing the panel row would move the colour
-                     * boundary across the text as it animates. */
-                    const uint16_t col = (my >= TEXT_ARTIST_MASK_ROW)
+                    /* Which line this row belongs to comes from the MASK, not
+                     * from a row comparison. The rasteriser stamped it because
+                     * it is the only place that actually knows; a geometric
+                     * test cuts across both lines once the block is rotated.
+                     * See row_line in Vinyl_Text.h. */
+                    const uint16_t col = (tm->row_line[my] == 1)
                                        ? TEXT_COL_ARTIST : TEXT_COL_TITLE;
                     const uint8_t *mrow = tm->alpha + (size_t)my * VINYL_TEXT_W;
                     uint16_t *dst = band + (size_t)(y - by) * VINYL_RECORD_D;
@@ -2827,9 +3211,14 @@ extern "C" void Vinyl_Record_Draw(float angle_deg)
                      * screen, not to the glyph, or it would crawl as the block
                      * rises. */
                     const uint8_t *tb = bayer8[y & 7];
-
                     for (int x = x0; x <= x1; x++) {
-                        const uint32_t a = mrow[x];
+                        /* Panel x back to MASK x. `x0`/`x1` were shifted into
+                         * panel space by the rise, so the sample has to shift
+                         * back or the glyphs would be read from the wrong
+                         * column while the block is travelling. */
+                        const int mx = x - rise_x;
+                        if (mx < 0 || mx >= VINYL_TEXT_W) continue;
+                        const uint32_t a = mrow[mx];
                         if (a == 0) continue;
                         /* Glyph coverage times the block's opacity: one
                          * multiply, and it is what makes the text fade in step
@@ -2974,12 +3363,26 @@ extern "C" void Vinyl_Record_Draw(float angle_deg)
         us_push += (uint32_t)(t2 - t1);
     }
 
-    vinyl_rec_us_total = (uint32_t)(esp_timer_get_time() - draw_t0);
+    const uint32_t total_us = (uint32_t)(esp_timer_get_time() - draw_t0);
+    vinyl_rec_us_total = total_us;
     vinyl_rec_us_gapmax = us_gap_max;
     (void)us_gap_total;
     vinyl_rec_us_clear = us_vig;   /* reported as the vignette stage */
     vinyl_rec_us_rot   = us_rot;
     vinyl_rec_us_push  = us_push;
+
+    /* Snapshot this frame if it is the worst since the last report. Threshold
+     * keeps the common case to one compare. See the block comment above the
+     * vinyl_wf_* definitions for why per-frame attribution exists. */
+    if (total_us > 60000 && total_us > vinyl_wf_total) {
+        vinyl_wf_total = total_us;
+        vinyl_wf_rot   = us_rot;
+        vinyl_wf_scrim = us_vig;
+        vinyl_wf_push  = us_push;
+        vinyl_wf_pre   = vinyl_rec_us_pre;
+        vinyl_wf_gap   = us_gap_max;
+        vinyl_wf_seq++;
+    }
 }
 
 /* ── Scanline compositor (no_fb mode) ───────────────────────────────────────

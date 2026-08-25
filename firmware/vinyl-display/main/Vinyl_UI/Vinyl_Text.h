@@ -54,30 +54,67 @@ extern "C" {
 #define VINYL_TEXT_ARTIST_Y 400
 #define VINYL_TEXT_ARTIST_H  22
 
-/* One contiguous mask spanning both bands, so the composite is a single
- * row-indexed lookup.
+/* One contiguous mask, so the composite is a single row-indexed lookup.
  *
- * The window extends VINYL_META_RISE_PX past the glyph rows at each end. The
- * reveal animates by offsetting the mask index (see the text pass in
- * Vinyl_Record_Draw), so at full rise a panel row samples up to 18 rows away —
- * without the margin the top of the title would be clipped for the first
- * ~380 ms of every reveal, which reads as the text growing rather than moving.
+ * FULL PANEL HEIGHT, and VINYL_ORIENT_DEG is why.
  *
- * 350..439 = 90 rows. 480 x 90 = ~42 KB per buffer, 84 KB for the pair. */
-#define VINYL_TEXT_Y0       (VINYL_TEXT_TITLE_Y - VINYL_META_RISE_PX)
-#define VINYL_TEXT_H        ((VINYL_TEXT_ARTIST_Y + VINYL_TEXT_ARTIST_H \
-                              + VINYL_META_RISE_PX) - VINYL_TEXT_Y0)
+ * This used to be a 90-row strip covering panel rows 350..439 - a horizontal
+ * band across the bottom, which is the only place unrotated metadata can go.
+ * That is 42 KB a buffer and it was the right shape for a display that always
+ * hangs the same way up.
+ *
+ * A ROUND panel does not. Once the text can sit at an arbitrary angle (see
+ * VINYL_ORIENT_DEG in Vinyl_Record.h), the block sweeps out of a bottom strip
+ * entirely: at 45 degrees the title's own corners land some 240 rows from
+ * where they started. There is no strip that contains every orientation except
+ * the whole disc, so the mask is now the whole disc.
+ *
+ * COST: 480 x 480 = 230 KB a buffer, 460 KB for the pair, in PSRAM - which the
+ * boot log shows 3.8 MB of. The per-frame cost does NOT scale with it, because
+ * the row spans below still bound the blend to the pixels that carry glyphs;
+ * an empty row costs one comparison whether the mask is 90 rows or 480.
+ *
+ * The reveal still animates by offsetting the mask index, and the margin that
+ * used to be built into the strip is now implicit - there is no edge to clip
+ * against until the text reaches the panel border. */
+#define VINYL_TEXT_Y0       0
+#define VINYL_TEXT_H        480
 
 /* Per-row horizontal extent of non-zero mask pixels.
  *
- * Text is sparse: a centred title covers maybe a third of the width. Recording
- * the real bounding span per row at rasterisation time keeps the per-frame
- * blend to the pixels that actually carry glyphs instead of walking all 480.
+ * Text is sparse: a centred title covers maybe a third of the width, and once
+ * rotated it covers a diagonal band that is mostly empty on any given row.
+ * Recording the real bounding span per row at rasterisation time keeps the
+ * per-frame blend to the pixels that actually carry glyphs instead of walking
+ * all 480 - which matters more now the mask is full height, not less.
  * x1 < x0 means the row is empty and is skipped entirely. */
 typedef struct {
     const uint8_t *alpha;             /* VINYL_TEXT_W * VINYL_TEXT_H, 0..255 */
     int16_t        row_x0[VINYL_TEXT_H];
     int16_t        row_x1[VINYL_TEXT_H];   /* inclusive */
+
+    /* Which line each mask ROW carries: 0 = title, 1 = artist, -1 = empty.
+     *
+     * REPLACES A GEOMETRIC TEST, because rotation broke it. The compositor used
+     * to pick the colour with `my >= TEXT_ARTIST_MASK_ROW` - the artist line
+     * starts at a known mask row, so anything below it is the artist. That is
+     * only true while the text is axis-aligned. Once the block is rotated (see
+     * VINYL_ORIENT_DEG) the boundary between the two lines is a slanted line,
+     * and a horizontal row test cuts across both of them - the colour would
+     * change partway along a single glyph.
+     *
+     * Recording it AT RASTERISATION time is exact, because that is the one
+     * place where which line a pixel belongs to is simply known: raster_line is
+     * called once per line and can stamp its own id. No geometry is involved,
+     * so it stays correct at any angle.
+     *
+     * Per row rather than per pixel: the two lines are separated along the
+     * text's own vertical axis and never share a rotated row in this layout, so
+     * a row is unambiguously one line or the other. A row that somehow received
+     * both keeps the first stamp, which is the title - the visible failure mode
+     * would be a slightly wrong colour on one row of a descender, not a
+     * corrupted mask. */
+    int8_t         row_line[VINYL_TEXT_H];
     bool           ready;
 } vinyl_text_mask_t;
 

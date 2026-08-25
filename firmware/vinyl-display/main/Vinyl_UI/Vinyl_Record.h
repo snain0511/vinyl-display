@@ -228,6 +228,37 @@ bool Vinyl_Record_SetArtJpeg(const uint8_t *jpeg, size_t len);
  * under the text rather than a soft rise from the panel edge. */
 #define VINYL_SCRIM_H     190
 
+/* ── Panel orientation ─────────────────────────────────────────────────────
+ *
+ * WHICH WAY IS DOWN, in degrees clockwise from the panel's own bottom edge.
+ *
+ * THE SCREEN IS ROUND, and that is the whole reason this constant exists. A
+ * rectangular panel announces its own orientation - the bezel is visibly
+ * crooked if it is mounted crooked - so "up" can be taken from the hardware. A
+ * circle looks identical at every angle, so NOTHING on this display indicates
+ * which way is up except the text and the shadow under it. The mount angle is
+ * therefore not a fact to be measured and corrected; it is a free parameter,
+ * and this constant is where it is chosen.
+ *
+ * The IMU is NOT used for this, deliberately. It reads a ~45 degree tilt, but
+ * that reading cannot distinguish a panel hanging at 45 degrees from a panel
+ * hanging straight with the accelerometer soldered at 45 degrees on the PCB -
+ * and on a round screen the two are indistinguishable to the eye as well. A
+ * fixed constant is honest about that: it says where the text goes, which is
+ * the only question the display actually has to answer.
+ *
+ * 0 puts the metadata along the panel's bottom edge, which is where the
+ * unrotated code put it. 45 was measured on the wall-mounted unit: the block
+ * was landing in the upper right, which is a 45 degree rotation of the bottom.
+ *
+ * COST. 0, 90, 180 and 270 are exact - the scrim's row ramp and the text mask
+ * transpose or flip with no resampling. Any other angle needs the per-pixel
+ * projection in the scrim pass and a rotated rasterisation of the text mask;
+ * both are implemented, but the text is resampled once per track change rather
+ * than being laid out natively, so a non-multiple-of-90 angle is very slightly
+ * softer. That is the price of an arbitrary mount and it is paid once. */
+#define VINYL_ORIENT_DEG  45
+
 /* Reveal timing, driven by the render task off esp_timer.
  *
  * These match what the LVGL animations were configured with, so the motion is
