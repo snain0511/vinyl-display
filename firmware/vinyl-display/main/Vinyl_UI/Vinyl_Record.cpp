@@ -1007,7 +1007,6 @@ constexpr int RING_INSET   = 0;
 constexpr int RING_W       = 6;
 constexpr int RING_R_OUT   = VINYL_RECORD_D / 2 - RING_INSET;   /* 240 - the rim */
 constexpr int RING_R_IN    = RING_R_OUT - RING_W;               /* 234 */
-
 /* The orientation offset in the ring's own angular units.
  *
  * `turn` runs 0..4096 for a full revolution (12 bits, not degrees), so the
@@ -1016,12 +1015,32 @@ constexpr int RING_R_IN    = RING_R_OUT - RING_W;               /* 234 */
  * be invisible, but rounding costs nothing and keeps the ring's zero and the
  * text's baseline derived from the same number without drift.
  *
- * Note the ring's zero is the oriented TOP while the text sits at the oriented
- * BOTTOM. That is not an inconsistency to be corrected - the dial is supposed
- * to start opposite the metadata - and it falls out of the shared constant
+ * ── IT IS SUBTRACTED, NOT ADDED, AND THAT IS THE WHOLE SUBTLETY ────────────
+ *
+ * The same constant moves the text and the ring in OPPOSITE directions,
+ * because the two rotate different things:
+ *
+ *   - The text rotates its CONTENT. Glyph coordinates are pushed round by
+ *     +135, so the block itself lands 135 further clockwise.
+ *
+ *   - The ring rotates the MEASUREMENT. Each pixel reports its own angle and
+ *     is compared against the sweep, so adding 135 to a pixel's angle makes
+ *     every pixel claim to be further round than it is - which drags the
+ *     drawn dial 135 the OTHER way.
+ *
+ * Adding it to both looked symmetric and was wrong by 270 degrees: the dial
+ * ended up at east while the metadata was correct, which is the signature of
+ * this exact mistake - one element right, the other off by twice the angle.
+ *
+ * A rotation applied to a coordinate and the same rotation applied to a
+ * measurement of that coordinate are inverses. Whenever a new element is
+ * oriented, ask which of the two it is doing before choosing the sign.
+ *
+ * The metadata sits at the oriented BOTTOM and the ring's zero at the oriented
+ * TOP. With the sign right, the half turn between them holds at any angle,
  * because `turn` is measured from 12 o'clock while the scrim ramp is measured
- * from the bottom edge. Both rotate by the same amount, so the half-turn
- * between them is preserved automatically. */
+ * from the bottom edge - the two references are already half a turn apart and
+ * both move together. */
 constexpr int32_t RING_ORIENT_TURN =
     (int32_t)((VINYL_ORIENT_DEG * 4096 + 180) / 360);
 
@@ -1287,7 +1306,7 @@ bool build_ring_geom()
                      *
                      * Wrapped into 0..4095 because the compare against the
                      * sweep assumes that range. */
-                    turn += RING_ORIENT_TURN;
+                    turn -= RING_ORIENT_TURN;
                     if (turn >= 4096) turn -= 4096;
                     if (turn < 0)     turn += 4096;
 
@@ -1574,7 +1593,7 @@ void draw_ring_band(uint16_t *band, int by, int first, int last, int32_t sweep)
                 /* Same oriented offset the precomputed path applies at init.
                  * Kept here too so the fallback draws the identical dial rather
                  * than silently reverting to 12 o'clock. */
-                turn += RING_ORIENT_TURN;
+                turn -= RING_ORIENT_TURN;
                 if (turn >= 4096) turn -= 4096;
                 if (turn < 0)     turn += 4096;
 
@@ -3129,7 +3148,22 @@ extern "C" void Vinyl_Record_Draw(float angle_deg)
              *
              * Fixed point: sin and cos are scaled by 4096 once per frame, so
              * the inner loop stays integer. */
-            constexpr float ORIENT_RAD = (float)VINYL_ORIENT_DEG * 3.14159265f / 180.0f;
+            /* NEGATED, for the same reason the ring's offset is subtracted.
+             *
+             * The text rotates its CONTENT: glyph coordinates are pushed round
+             * by +VINYL_ORIENT_DEG, so the block lands that much further
+             * clockwise. The scrim rotates a MEASUREMENT: it projects each
+             * pixel onto the down axis to find its depth in the ramp, and
+             * rotating the axis you measure against moves the resulting
+             * gradient the OTHER way.
+             *
+             * Using the same sign for both put the shadow to the SIDE of the
+             * text instead of under it - the two were rotated in opposite
+             * directions by the identical constant. A rotation applied to a
+             * coordinate and the same rotation applied to a measurement of
+             * that coordinate are inverses; the sign has to account for which
+             * one is happening. */
+            constexpr float ORIENT_RAD = -(float)VINYL_ORIENT_DEG * 3.14159265f / 180.0f;
             const int32_t o_sin = (int32_t)(sinf(ORIENT_RAD) * 4096.0f);
             const int32_t o_cos = (int32_t)(cosf(ORIENT_RAD) * 4096.0f);
             constexpr int32_t DISC_R = VINYL_RECORD_D / 2;
@@ -3208,27 +3242,29 @@ extern "C" void Vinyl_Record_Draw(float angle_deg)
              * of rising. */
             const vinyl_text_mask_t *tm = Vinyl_Text_Get();
             if (tm != nullptr && tm->ready && tm->alpha != nullptr) {
-                /* THE RISE TRAVELS ALONG THE ORIENTED AXIS, not straight up.
+                /* THE RISE TRAVELS ALONG THE ORIENTED AXIS, not straight up,
+                 * and the angle is NEGATED for the usual reason.
                  *
                  * The mockup slides the block 18 px against "up" as it fades in
                  * (translateY(18px) -> 0). With the panel rotated, "up" is no
                  * longer the negative y axis, so a purely vertical offset would
-                 * make the text slide diagonally across itself - the glyphs
-                 * would arrive at their resting place from the wrong side.
+                 * make the text slide sideways relative to its own baseline
+                 * instead of rising under it.
                  *
-                 * Decomposing the rise onto the oriented axis keeps the motion
-                 * perpendicular to the text's own baseline at any angle. At
-                 * orientation 0 rise_x is zero and rise_y is meta_rise, which
-                 * is exactly the previous behaviour.
+                 * These offsets are applied to the MASK INDEX - they say which
+                 * mask pixel a given panel pixel samples - so they are a
+                 * measurement, not a placement, and carry the opposite sign to
+                 * the rotation the glyphs themselves were written with. Same
+                 * inverse relationship as the scrim's projection and the ring's
+                 * turn offset; getting it wrong here slides the reveal off to
+                 * one side rather than lifting it.
                  *
-                 * Both are applied to the MASK index, so the signs follow the
-                 * same inversion the comment above describes: to draw a glyph
-                 * further along an axis, a given panel pixel samples further
-                 * BACK along that axis in the mask. */
-                const int rise_y = (int)lroundf((float)meta_rise * cosf(
-                                     (float)VINYL_ORIENT_DEG * 3.14159265f / 180.0f));
-                const int rise_x = (int)lroundf((float)meta_rise * sinf(
-                                     (float)VINYL_ORIENT_DEG * 3.14159265f / 180.0f));
+                 * At orientation 0 rise_x is zero and rise_y is meta_rise,
+                 * which is exactly the previous behaviour. */
+                constexpr float RISE_RAD =
+                    -(float)VINYL_ORIENT_DEG * 3.14159265f / 180.0f;
+                const int rise_y = (int)lroundf((float)meta_rise * cosf(RISE_RAD));
+                const int rise_x = (int)lroundf((float)meta_rise * sinf(RISE_RAD));
 
                 for (int y = first; y <= last; y++) {
                     const int my = y - VINYL_TEXT_Y0 - rise_y;
