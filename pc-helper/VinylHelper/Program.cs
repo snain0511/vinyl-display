@@ -318,6 +318,35 @@ internal static class Program
             catch (Exception ex)
             {
                 Console.WriteLine($"  disconnected: {ex.Message}");
+
+                // A NON-101 HANDSHAKE MEANS THE WRONG HOST, NOT A BROKEN ONE.
+                //
+                // ClientWebSocket reports "status code '200' when status code
+                // '101' was expected" when the thing at this address answers
+                // HTTP but does not speak WebSocket. The display always speaks
+                // WebSocket on /ws, so this cannot be the display - it is some
+                // other device that has taken the address the cache holds.
+                //
+                // The /id probe in IsReachableAsync should already have caught
+                // that, and this is the backstop for the case it cannot: a
+                // device that happens to answer /id correctly but then fails
+                // the upgrade, or a cache written by an older build. Dropping
+                // the hint forces the next attempt through mDNS.
+                //
+                // Handshake failures are the ONLY case that clears the cache.
+                // A refused or timed-out connection must keep it, because the
+                // overwhelmingly common cause of those is the display
+                // rebooting - and its mDNS responder is down at the same time,
+                // so discarding the hint leaves the helper with no way to find
+                // it at all. See the note in ResolveTargetAsync.
+                if (ex.Message.Contains("'101'") && CachedAddress is not null)
+                {
+                    Console.WriteLine(
+                        $"  {CachedAddress} answered HTTP but not WebSocket - " +
+                        "that is not the display. Dropping the cached address.");
+                    CachedAddress = null;
+                    try { File.Delete(CacheFile); } catch { /* best effort */ }
+                }
             }
 
             if (cts.IsCancellationRequested) break;
@@ -398,17 +427,54 @@ internal static class Program
         return uri;
     }
 
-    /// Short TCP probe used to validate the cached address.
+    /// Token the display's /id endpoint returns. Contract with the firmware:
+    /// see id_handler in firmware/vinyl-display/main/Net/Vinyl_Net.c. If it
+    /// changes there it must change here, or the helper decides a working
+    /// display is an impostor and re-resolves on every single attempt.
+    private const string DeviceIdToken = "vinyl-display";
+
+    /// One HttpClient for the whole process. HttpClient is meant to be shared;
+    /// one per probe leaks sockets in TIME_WAIT. The per-probe deadline comes
+    /// from the CancellationToken, so the client itself has no timeout.
+    private static readonly HttpClient Probe =
+        new() { Timeout = Timeout.InfiniteTimeSpan };
+
+    /// <summary>
+    /// Probe used to validate the cached address.
+    ///
+    /// THIS ASKS "ARE YOU THE DISPLAY?", NOT "IS ANYTHING THERE?", and the
+    /// difference is a whole debugging session - see handoff.md 17.3.
+    ///
+    /// The previous version opened a TCP connection and returned
+    /// client.Connected. That succeeds against ANY device listening on the
+    /// port. When the display's DHCP lease moved and another device took its
+    /// old address, the probe passed, the stale cache was reused, and every
+    /// attempt failed with
+    ///
+    ///     The server returned status code '200' when status code '101' was expected
+    ///
+    /// forever - because the impostor answered HTTP but did not speak
+    /// WebSocket. That message names the symptom and hides the cause: it reads
+    /// as a broken WebSocket server and is actually the wrong host entirely.
+    ///
+    /// GET /id returns a known token, so a wrong device fails the probe and the
+    /// name gets re-resolved. Costs one small HTTP round trip on a LAN, against
+    /// the ~2.7 s cold mDNS lookup this cache exists to avoid.
+    /// </summary>
     private static async Task<bool> IsReachableAsync(
         IPAddress addr, int port, int timeoutMs, CancellationToken ct)
     {
-        using var client = new System.Net.Sockets.TcpClient();
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
         timeout.CancelAfter(timeoutMs);
         try
         {
-            await client.ConnectAsync(addr, port, timeout.Token);
-            return client.Connected;
+            // Bracketed for IPv6; harmless for IPv4.
+            var hostPart = addr.AddressFamily ==
+                System.Net.Sockets.AddressFamily.InterNetworkV6
+                    ? $"[{addr}]" : addr.ToString();
+            var body = await Probe.GetStringAsync(
+                $"http://{hostPart}:{port}/id", timeout.Token);
+            return body.Trim() == DeviceIdToken;
         }
         catch { return false; }
     }

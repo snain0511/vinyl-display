@@ -248,6 +248,18 @@ static void handle_text_frame(const char *payload)
     cJSON_Delete(root);
 }
 
+/* Identity probe. See the registration in Vinyl_Net_Init for why this exists.
+ *
+ * The token is matched EXACTLY by the helper, so it is a contract between the
+ * two halves of this project: if it changes here it must change in
+ * pc-helper/VinylHelper/Program.cs (DeviceIdToken) or the helper will decide a
+ * working display is an impostor and re-resolve on every attempt. */
+static esp_err_t id_handler(httpd_req_t *req)
+{
+    httpd_resp_set_type(req, "text/plain");
+    return httpd_resp_sendstr(req, "vinyl-display");
+}
+
 static esp_err_t ws_handler(httpd_req_t *req)
 {
     if (req->method == HTTP_GET) {
@@ -728,6 +740,32 @@ void Vinyl_Net_Init(void)
         .is_websocket = true,
     };
     ESP_ERROR_CHECK(httpd_register_uri_handler(server, &ws_uri));
+
+    /* IDENTITY ENDPOINT. This exists because of the §17.3 fault.
+     *
+     * The helper caches the last address the display resolved to and probes it
+     * with a TCP connect before reusing it. When the board's DHCP lease moved
+     * and a DIFFERENT DEVICE took the old address, that probe still succeeded -
+     * a TCP connect proves only that something is listening on port 80, not
+     * that it is this display. The helper dialled the impostor forever, and the
+     * only symptom was a WebSocket handshake reporting "status code '200' when
+     * status code '101' was expected", which reads like a broken server and
+     * sent a whole session looking at firmware.
+     *
+     * A GET of /id returns a fixed token, so the probe can ask "are you the
+     * display?" instead of "is anything there?". Anything else - a 200 with the
+     * wrong body, a 404, a timeout - means the address is stale and the helper
+     * re-resolves the name.
+     *
+     * Deliberately trivial: no state, no JSON, no allocation, and it must stay
+     * that way. It answers before WiFi has a helper attached and its whole
+     * purpose is to be the cheapest possible proof of identity. */
+    static const httpd_uri_t id_uri = {
+        .uri = "/id",
+        .method = HTTP_GET,
+        .handler = id_handler,
+    };
+    ESP_ERROR_CHECK(httpd_register_uri_handler(server, &id_uri));
 
     ESP_LOGI(NET_TAG, "WS server up, waiting for WiFi + PC helper");
 }
