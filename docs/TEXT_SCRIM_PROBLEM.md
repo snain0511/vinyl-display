@@ -5,7 +5,7 @@
 > The answer was **candidate (a) in §7**: the record composites the text itself,
 > so there is exactly one writer for every pixel on the panel. LVGL no longer
 > draws anything — it rasterises glyphs into an alpha mask once per track and
-> the compositor blends it. See `handoff.md` §10.1.
+> the compositor blends it.
 >
 > Two things in this document are now known to be WRONG:
 >
@@ -22,8 +22,7 @@
 
 This document states the goal, the hardware and software constraints, everything
 that was tried and why each failed, and the question that was eventually
-answered. It is written so someone with no prior context (human or another
-model) can reason about it.
+answered. It is written so someone with no prior context can reason about it.
 
 ---
 

@@ -1,6 +1,6 @@
 # Decisions — Vinyl Music Display
 
-Locked 2026-07-29. Answers to handoff.md Section 5.
+Locked 2026-07-29.
 
 ## 1. PC-side SMTC helper: **C# / .NET**
 First-class WinRT projection. `GlobalSystemMediaTransportControlsSessionManager`,
@@ -92,7 +92,6 @@ be told what is playing, so the panel can never disagree with the PC. A local
 nudge animation covers the round-trip latency so the gesture still feels instant.
 
 ## Deferred
-- Git is not on PATH on this machine — repo not initialized yet.
 - Rotation frame count (see §5), pending M2 measurements.
 - Album-art accent extraction for the ring (see §5b), pending M4 and real covers.
 - Whether the metadata dwell should also trigger on play/pause, not just track

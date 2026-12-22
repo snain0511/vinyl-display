@@ -60,7 +60,7 @@
  * It worked — smooth, but quantised to whatever fit in RAM, and 1-degree
  * rotation needs 360 frames which does not fit by an order of magnitude.
  * Vinyl_Record.cpp rotates at an arbitrary float angle instead, with no
- * per-step storage at all. See docs/handoff.md §8b. */
+ * per-step storage at all. */
 
 /* Baked-in disc treatment: a radial vignette composited into the art bitmap
  * once per track change, so spinning costs no more than plain art. Grooves

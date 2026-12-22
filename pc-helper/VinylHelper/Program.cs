@@ -245,7 +245,7 @@ internal static class Program
         Path.GetTempPath(), "vinyl-helper-last-ip.txt");
 
     /// 8x8 Bayer matrix, same one the firmware uses â€” see
-    /// docs/handoff.md on RGB565 banding.
+    /// RGB565 banding.
     private static readonly int[,] Bayer8 =
     {
         {  0, 32,  8, 40,  2, 34, 10, 42 },
@@ -443,7 +443,7 @@ internal static class Program
     /// Probe used to validate the cached address.
     ///
     /// THIS ASKS "ARE YOU THE DISPLAY?", NOT "IS ANYTHING THERE?", and the
-    /// difference is a whole debugging session - see handoff.md 17.3.
+    /// difference matters.
     ///
     /// The previous version opened a TCP connection and returned
     /// client.Connected. That succeeds against ANY device listening on the

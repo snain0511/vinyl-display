@@ -25,7 +25,7 @@ CONFIG_ESP32S3_DEFAULT_CPU_FREQ_240=y
 CONFIG_ESP32S3_DEFAULT_CPU_FREQ_MHZ=240
 
 # ---------------------------------------------------------------------------
-# Performance. This panel is PSRAM-bandwidth bound (see docs/handoff.md Â§4),
+# Performance. This panel is PSRAM-bandwidth bound,
 # so these are ordered by how much they actually move FPS.
 # ---------------------------------------------------------------------------
 

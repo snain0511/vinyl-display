@@ -701,7 +701,7 @@ void app_main(void)
      * feature nothing uses, that is a real hazard for no benefit.
      *
      * The driver is still compiled and SD_Init() still works if a future
-     * feature wants it - the SD cover cache in docs/handoff.md 10.9 is the
+     * feature wants it - an SD cover cache is the
      * likely candidate. Turn the auto-format off before using it. */
 
     /* Before LVGL_Init, deliberately. Both compete for internal SRAM, and the
