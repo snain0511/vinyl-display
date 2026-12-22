@@ -1,4 +1,4 @@
-﻿CONFIG_LV_MEM_CUSTOM=y
+CONFIG_LV_MEM_CUSTOM=y
 CONFIG_LV_MEMCPY_MEMSET_STD=y
 CONFIG_LV_USE_USER_DATA=y
 CONFIG_LV_USE_CHART=y
@@ -52,6 +52,14 @@ CONFIG_LV_DISP_DEF_REFR_PERIOD=16
 # Tick every 1 ms rather than 10. The spin animation is time-driven, so a
 # coarse tick makes rotation visibly steppy independent of frame rate.
 CONFIG_FREERTOS_HZ=1000
+
+# Per-task CPU accounting, for the jitter hunt. The 20-second contention
+# events show every render band uniformly 3-4x slower - bus contention, not a
+# task stall - and the only way to name the contender is to diff per-task CPU
+# time across one of those windows. Run-time stats cost one timer read per
+# context switch; negligible against a 44 ms frame.
+CONFIG_FREERTOS_USE_TRACE_FACILITY=y
+CONFIG_FREERTOS_GENERATE_RUN_TIME_STATS=y
 
 # Shadow drawing is unused by this UI and its cache costs RAM. Explicitly zero.
 CONFIG_LV_SHADOW_CACHE_SIZE=0

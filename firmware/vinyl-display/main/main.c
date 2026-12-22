@@ -283,6 +283,7 @@ static void Vinyl_StatsReport(lv_timer_t *t)
     static uint32_t last_seq;
     const bool fresh = (vinyl_stats_seq != last_seq);
     if (fresh) last_seq = vinyl_stats_seq;
+    bool wf_fired = false;
 
     extern uint32_t vinyl_rec_us_clear, vinyl_rec_us_rot, vinyl_rec_us_push;
     extern uint32_t vinyl_rec_us_total, vinyl_rec_us_pre, vinyl_rec_us_gapmax;
@@ -395,17 +396,51 @@ static void Vinyl_StatsReport(lv_timer_t *t)
     {
         extern uint32_t vinyl_wf_total, vinyl_wf_rot, vinyl_wf_scrim;
         extern uint32_t vinyl_wf_push, vinyl_wf_pre, vinyl_wf_gap;
+        extern uint32_t vinyl_wf_bandmax;
+        extern int64_t  vinyl_wf_at_us;
         extern uint32_t vinyl_wf_seq;
         static uint32_t last_wf_seq;
         if (vinyl_wf_seq != last_wf_seq) {
             last_wf_seq = vinyl_wf_seq;
+            /* bandmax is the discriminator: one band carrying nearly all of
+             * rot means the task STALLED mid-band (a floating task on core
+             * 1, or the flash cache disabled under us); every band a few ms
+             * means the PSRAM bus was merely SHARED. Normal band time is
+             * well under 1 ms. */
             ESP_LOGW(MAIN_TAG,
-                     "worst frame: tot %u = rot %u + scrim %u + push %u"
-                     " + pre %u + gap %u",
+                     "worst frame @%lldms: tot %u = rot %u + scrim %u + push %u"
+                     " + pre %u + gap %u | bandmax %u",
+                     (long long)(vinyl_wf_at_us / 1000),
                      (unsigned)vinyl_wf_total, (unsigned)vinyl_wf_rot,
                      (unsigned)vinyl_wf_scrim, (unsigned)vinyl_wf_push,
-                     (unsigned)vinyl_wf_pre, (unsigned)vinyl_wf_gap);
+                     (unsigned)vinyl_wf_pre, (unsigned)vinyl_wf_gap,
+                     (unsigned)vinyl_wf_bandmax);
             vinyl_wf_total = 0;      /* re-arm for the next window */
+            wf_fired = true;
+        }
+    }
+
+    /* Per-task CPU accounting around a contention event.
+     *
+     * bandmax proved the 20-second events are bus CONTENTION - every band
+     * uniformly slower - so the question is who else is touching PSRAM.
+     * Snapshots of vTaskGetRunTimeStats are taken every second regardless;
+     * when a worst frame fires, the next four snapshots are printed so the
+     * culprit shows up as a delta between consecutive captures. A contender
+     * that burns CPU names itself here; an empty diff means the master is
+     * pure DMA (WiFi RX most likely) and no task will ever show it. */
+    {
+        static char rts_buf[2048];
+        static uint32_t rts_pending = 0;
+        vTaskGetRunTimeStats(rts_buf);
+        if (wf_fired) {
+            rts_pending = 4;
+        } else if (rts_pending > 0) {
+            rts_pending--;
+        }
+        if (wf_fired || rts_pending > 0) {
+            printf("== rts @%lldms ==\n%s",
+                   (long long)(esp_timer_get_time() / 1000), rts_buf);
         }
     }
 

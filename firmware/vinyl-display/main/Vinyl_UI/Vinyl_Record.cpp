@@ -410,6 +410,87 @@ void build_scrim()
     }
 }
 
+
+/* ── Shadow gamma, applied to the artwork at decode ─────────────────────────
+ *
+ * THE DITHER DID NOT FIX THIS, AND WAS NEVER GOING TO. Reported after the
+ * dither landed: "the dark tracks require much darker black". That is a
+ * different complaint from the one the dither addresses, and the distinction
+ * is worth stating because the two look similar in a description:
+ *
+ *   - DITHERING fixes BANDING - visible steps in a gradient. It preserves the
+ *     mean by construction (that is what makes it correct), so it cannot and
+ *     will not make anything darker.
+ *   - This fixes LEVEL - blacks that are not black enough.
+ *
+ * Nothing in the pipeline was lifting them. Checked, in order: the firmware's
+ * vignette only ever darkens (keep <= 1); the helper's vignette likewise, with
+ * VigVCentre = 0 so the middle is untouched; UnsharpMask and Prefilter, which
+ * WOULD lift darks around edges, are both disabled (amount 0.0, sigma 0.0);
+ * and the decoded values themselves log correctly - a dark quadrant came
+ * through at r=4 g=10 b=5 in 5/6/5, which is genuinely near-black data.
+ *
+ * So the data is right and the PANEL's rendering of it is not. An IPS panel
+ * with a lifted low end is a gamma-curve property, and the ST7701S carries its
+ * own gamma tables in the init sequence (registers 0xB0/0xB1).
+ *
+ * THIS IS NOT DONE THERE, DELIBERATELY. Those tables are a long fragile
+ * register dump that the project's own rules say not to hand-edit, a wrong
+ * value can leave the panel unreadable, and the effect of any single byte is
+ * not locally obvious. A lookup applied to the artwork instead is exact,
+ * costs nothing per frame - it runs once per track change, inside the decode
+ * that already exists - and is reverted by setting one constant to 1.0.
+ *
+ * WHAT IT DOES. An exponent above 1 pulls values down, and pulls them down
+ * hardest in the low end where the curve is steepest, which is exactly the
+ * region being complained about:
+ *
+ *     out = 255 * (in/255) ^ SHADOW_GAMMA
+ *
+ *   in=8   -> 4     (a near-black stays near-black, but deepens)
+ *   in=32  -> 20
+ *   in=64  -> 45
+ *   in=128 -> 107
+ *   in=255 -> 255   (white is FIXED - the endpoint is exact at any exponent)
+ *
+ * White being fixed is the property that makes this safe to tune: it deepens
+ * the shadows without dimming the picture, so a cover does not lose its
+ * highlights the way lowering the backlight would.
+ *
+ * TUNING. 1.0 is off. 1.35 is a moderate deepening and the starting value.
+ * Raise toward 1.6 for more; past about 1.8 mid-tones start to look muddy and
+ * the artwork loses its midrange rather than just its blacks. Change this one
+ * number - do not touch the ST7701S tables.
+ *
+ * ORDER MATTERS: the gamma is applied to the 8-bit value BEFORE the dithered
+ * quantisation to 5/6 bits, so the dither still does its job on the curve's
+ * output. Doing it after would quantise twice and reintroduce the banding the
+ * dither exists to remove. */
+constexpr float SHADOW_GAMMA = 1.35f;
+
+/* 8-bit in, 8-bit out. 256 bytes, built once at init.
+ *
+ * A table rather than a powf per pixel: the decode touches 384*384 = 147 K
+ * pixels three times over, and powf is far too expensive to run half a million
+ * times per track change on this part. */
+uint8_t shadow_lut[256];
+bool    shadow_lut_ready = false;
+
+void build_shadow_lut()
+{
+    if (shadow_lut_ready) return;
+    for (int i = 0; i < 256; i++) {
+        if (SHADOW_GAMMA == 1.0f) {
+            shadow_lut[i] = (uint8_t)i;                 /* exact identity */
+        } else {
+            const float v = powf((float)i / 255.0f, SHADOW_GAMMA);
+            int o = (int)(v * 255.0f + 0.5f);
+            if (o < 0) o = 0; else if (o > 255) o = 255;
+            shadow_lut[i] = (uint8_t)o;
+        }
+    }
+    shadow_lut_ready = true;
+}
 void build_vignette()
 {
     if (vig_keep != nullptr) return;
@@ -2061,6 +2142,7 @@ extern "C" bool Vinyl_Record_Init(void)
     build_spans();
     build_scrim();
     build_vignette();
+    build_shadow_lut();   /* before any art can be decoded; see SHADOW_GAMMA */
     if (vig_keep == nullptr) {
         ESP_LOGE(REC_TAG, "vignette LUT alloc failed (%d B)", VIG_LEN);
         band_sprite->deleteSprite();  delete band_sprite;  band_sprite = nullptr;
@@ -2349,9 +2431,13 @@ extern "C" bool Vinyl_Record_SetArtJpeg(const uint8_t *jpeg, size_t len)
                  * `th * MAX_SCALE / 64` spreads the threshold across exactly
                  * one output LSB; per channel because red/blue keep 5 bits and
                  * green keeps 6. */
-                const uint32_t r8 = srow[x * 3 + 0];
-                const uint32_t g8 = srow[x * 3 + 1];
-                const uint32_t b8 = srow[x * 3 + 2];
+                /* Shadow gamma FIRST, on the 8-bit value, then the dithered
+                 * quantisation below. See SHADOW_GAMMA: the dither has to act
+                 * on the curve's output or the darks would be quantised twice
+                 * and the banding it removes would come straight back. */
+                const uint32_t r8 = shadow_lut[srow[x * 3 + 0]];
+                const uint32_t g8 = shadow_lut[srow[x * 3 + 1]];
+                const uint32_t b8 = shadow_lut[srow[x * 3 + 2]];
 
                 uint32_t r5 = (r8 * 31 + (th * 255 / 64)) / 255;
                 uint32_t g6 = (g8 * 63 + (th * 255 / 64)) / 255;
@@ -2913,6 +2999,24 @@ extern "C" uint32_t vinyl_wf_total, vinyl_wf_rot, vinyl_wf_scrim,
 extern "C" uint32_t vinyl_wf_seq;
 uint32_t vinyl_wf_total, vinyl_wf_rot, vinyl_wf_scrim,
          vinyl_wf_push, vinyl_wf_pre, vinyl_wf_gap;
+/* Wall-clock esp_timer time of the worst frame, and the SLOWEST SINGLE BAND
+ * inside it. The pair discriminates two mechanisms that look identical in the
+ * stage totals:
+ *
+ *   one band ~= (rot - normal)  -> a STALL: the task did not run for that
+ *                                  stretch. A floating task landed on core 1
+ *                                  above priority 5, or an ISR storm, or the
+ *                                  flash cache was disabled under us.
+ *   every band ~2-3x slower    -> CONTENTION: we ran the whole time but the
+ *                                  PSRAM bus was shared with someone else
+ *                                  (WiFi DMA, another core's burst).
+ *
+ * Normal band time is rot/30, i.e. well under 1 ms; anything over ~5 ms in ONE
+ * band is a stall by this definition. */
+extern "C" uint32_t vinyl_wf_bandmax;
+extern "C" int64_t  vinyl_wf_at_us;
+uint32_t vinyl_wf_bandmax;
+int64_t  vinyl_wf_at_us;
 uint32_t vinyl_wf_seq;
 
 extern "C" void Vinyl_Record_Draw(float angle_deg)
@@ -2949,6 +3053,7 @@ extern "C" void Vinyl_Record_Draw(float angle_deg)
 
     uint32_t us_rot = 0, us_vig = 0, us_push = 0;
     uint32_t us_gap_max = 0, us_gap_total = 0;
+    uint32_t us_band_max = 0;            /* slowest single band this frame */
     int64_t  prev_t2 = 0;
 
     /* LGFX does the rotation, not hand-written C.
@@ -3446,6 +3551,9 @@ extern "C" void Vinyl_Record_Draw(float angle_deg)
         }
         prev_t2 = t2;
 
+        const uint32_t band_us = (uint32_t)(t2 - t0);
+        if (band_us > us_band_max) us_band_max = band_us;
+
         us_rot  += (uint32_t)(t_rot - t0);
         us_vig  += (uint32_t)(t1 - t_rot);
         us_push += (uint32_t)(t2 - t1);
@@ -3463,12 +3571,14 @@ extern "C" void Vinyl_Record_Draw(float angle_deg)
      * keeps the common case to one compare. See the block comment above the
      * vinyl_wf_* definitions for why per-frame attribution exists. */
     if (total_us > 60000 && total_us > vinyl_wf_total) {
-        vinyl_wf_total = total_us;
-        vinyl_wf_rot   = us_rot;
-        vinyl_wf_scrim = us_vig;
-        vinyl_wf_push  = us_push;
-        vinyl_wf_pre   = vinyl_rec_us_pre;
-        vinyl_wf_gap   = us_gap_max;
+        vinyl_wf_total   = total_us;
+        vinyl_wf_rot     = us_rot;
+        vinyl_wf_scrim   = us_vig;
+        vinyl_wf_push    = us_push;
+        vinyl_wf_pre     = vinyl_rec_us_pre;
+        vinyl_wf_gap     = us_gap_max;
+        vinyl_wf_bandmax = us_band_max;
+        vinyl_wf_at_us   = draw_t0;
         vinyl_wf_seq++;
     }
 }
